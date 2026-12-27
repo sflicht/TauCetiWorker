@@ -13,7 +13,9 @@ parking paragraph in `prompts/roadmap.md` (both variants) and `prompts/roadmap-r
 ## When it applies
 
 Only host (non-Bubble) roadmap rounds with no target list, `--source`, umbrella or cross-source
-inventory, since those constraints are not re-checked when a parked commit resumes.
+inventory, since those constraints are not re-checked when a parked commit resumes. A `--goal`
+round whose lists branch is unavailable falls back to an ordinary round in one of the goal's
+areas and resumes only parked work from that fallback area.
 
 ## Capture
 
@@ -35,6 +37,7 @@ It then stores `change.patch`, `body.md` and `record.json` under
 
 At the start of an eligible round, before authoring, the worker takes at most one record due for a
 recheck (hourly) whose designated area matches the round (any area when the round is unrestricted).
+A goal fallback is restricted to the area it drew.
 Without launching an agent it checks that no open or merged pull request carries the marker, applies
 the patch detached on the prepared base, reruns `sources`, and takes the authoring claim. If any
 step fails, the checkout is restored exactly as prepared (the round stops if that cannot be

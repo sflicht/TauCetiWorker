@@ -5589,8 +5589,12 @@ other contributors' claims, or the hard rules of the repo.
     parked = None
     if parking:
         # As in the prompt above, an explicitly selected area wins over the same area in --roadmap-skip.
+        # A goal whose lists are unavailable falls back to one of the goal's areas. That round is
+        # pinned to the fallback area; the original auto/any selection must not resume parked work
+        # from outside the goal.
         effective_skip = [a for a in skip if a != only]
-        parked = resume_parked_roadmap(w, effective_skip, only, designated in ("any", "auto", ""), base)
+        unrestricted = designated in ("any", "auto", "") and goal_name is None
+        parked = resume_parked_roadmap(w, effective_skip, only, unrestricted, base)
     handoff = roadmap_parking.reset_handoff(w.cfg.state)
     prompt = fill_prompt(
         HERE / "prompts" / "roadmap.md",

@@ -13,7 +13,9 @@ Pins tauceti_worker/roadmap_parking.py and its use in work_units.do_roadmap:
      is back on the prepared base.
   4. `settle` drops a record whose branch was published and retires one out of attempts.
   5. do_roadmap launches the resume prompt for an eligible record, offers parking in ordinary
-     host rounds, and captures a request after a round that published nothing.
+     host rounds, and captures a request after a round that published nothing. A goal whose lists
+     are unavailable falls back to one of the goal's areas and does not resume parked work from
+     another area.
 """
 
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
@@ -582,6 +584,99 @@ class Round(Fixture):
         prompt, guard = self.round_with_skip("CFSGStatement", "CFSGStatement,ChevalleyGroups")
         guard.assert_not_called()
         self.assertNotIn("You are resuming a pull request", prompt)
+
+    GOAL_ONLY_A = (
+        "# Goal: only MeasureTheory\n<!-- tauceti-targets:v1 -->\n\n## MeasureTheory\n"
+        "- [ ] `item-1` — a goal item (needs: none)\n"
+    )
+
+    def goal_checkout(self, lists_source):
+        """A goal containing only MeasureTheory, with the lists branch in `lists_source`."""
+        from tauceti_worker import shared_repositories as shared
+
+        goals = self.state / "refs" / "roadmap" / "goals"
+        goals.mkdir(parents=True, exist_ok=True)
+        (goals / "OnlyA-items.md").write_text(self.GOAL_ONLY_A)
+
+        def fetch(repo, dest):
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            if lists_source is not None:
+                shared._SOURCES[str(Path(dest).resolve())] = ("lists", lists_source)
+            return True
+
+        for context in (
+            patch.dict(
+                os.environ,
+                {
+                    "TAUCETI_GOAL": "OnlyA",
+                    "TAUCETI_GOAL_ONLY": "0",
+                    "TAUCETI_ROADMAP_LISTS_REF": "lists",
+                },
+            ),
+            patch.object(work, "fetch_ref", side_effect=fetch),
+            patch.object(work, "roadmap_areas", return_value=["MeasureTheory", "CFSGStatement", "ChevalleyGroups"]),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def auto_goal_round(self):
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        guard = Mock(return_value=(0, "local-sources: PASS\n"))
+        with patch.object(rp, "sources_check", guard):
+            self.assertEqual(work.do_roadmap(self.worker, None, Candidate(0, "", "auto"), self.opts, bubble=False), 0)
+        self.assertEqual(len(prompts), 1)
+        return prompts[0], guard
+
+    def test_goal_fallback_does_not_resume_a_parked_commit_outside_the_goal(self):
+        # --goal without --goal-only, lists unavailable: the round falls back to MeasureTheory.
+        # The original auto selection must not make resume unrestricted and pick a parked B commit.
+        parked = self.parked_for_resume("CFSGStatement")
+        self.goal_checkout("unavailable")
+        prompt, guard = self.auto_goal_round()
+        guard.assert_not_called()
+        self.assertNotIn("You are resuming a pull request", prompt)
+        self.assertIn("Start with `MeasureTheory`", prompt)
+        self.assertTrue(parked.path.exists())
+        self.assertEqual(json.loads((parked.path / "record.json").read_text())["checked_at"], 0)
+
+    def test_goal_fallback_resumes_a_parked_commit_from_the_fallback_area(self):
+        self.parked_for_resume("MeasureTheory")
+        self.goal_checkout("unavailable")
+        prompt, guard = self.auto_goal_round()
+        guard.assert_called_once()
+        self.assertIn("You are resuming a pull request", prompt)
+
+    def test_goal_assignment_does_not_resume_a_parked_commit_outside_the_goal(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        self.worker.gh = SimpleNamespace(
+            open_prs=Mock(return_value=[]),
+            merged_prs=Mock(return_value=[]),
+        )
+        self.worker.claims = SimpleNamespace(begin_target_work=Mock(return_value=0))
+        self.goal_checkout("branch")
+        with patch.object(work, "resume_parked_roadmap") as resume:
+            prompt, guard = self.auto_goal_round()
+        resume.assert_not_called()
+        guard.assert_not_called()
+        self.assertNotIn("You are resuming a pull request", prompt)
+        self.assertTrue(parked.path.exists())
+
+    def test_goal_eligible_fallback_does_not_resume_a_parked_commit_outside_the_goal(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        marker = '<!--tauceti-target:v1 {"focus":"MeasureTheory","id":"item-1"}-->'
+        self.worker.gh = SimpleNamespace(
+            open_prs=Mock(return_value=[{"number": 7, "body": marker}]),
+            merged_prs=Mock(return_value=[]),
+        )
+        self.goal_checkout("branch")
+        with patch.object(work, "resume_parked_roadmap") as resume:
+            prompt, guard = self.auto_goal_round()
+        resume.assert_not_called()
+        guard.assert_not_called()
+        self.assertNotIn("You are resuming a pull request", prompt)
+        self.assertIn("Start with `MeasureTheory`", prompt)
+        self.assertTrue(parked.path.exists())
 
 
 def installed_toolchain():
