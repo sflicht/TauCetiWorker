@@ -15,7 +15,8 @@ Pins tauceti_worker/roadmap_parking.py and its use in work_units.do_roadmap:
   5. do_roadmap launches the resume prompt for an eligible record, offers parking in ordinary
      host rounds, and captures a request after a round that published nothing. A goal whose lists
      are unavailable falls back to one of the goal's areas and does not resume parked work from
-     another area.
+     another area. An automatic round resumes only the current core areas and the non-core
+     prerequisites those core READMEs name, unless --all-roadmaps.
 """
 
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
@@ -677,6 +678,52 @@ class Round(Fixture):
         self.assertNotIn("You are resuming a pull request", prompt)
         self.assertIn("Start with `MeasureTheory`", prompt)
         self.assertTrue(parked.path.exists())
+
+    def core_checkout(self, *, prerequisite=False):
+        """Only MeasureTheory is core. CFSGStatement is non-core, and optionally a linked prerequisite."""
+        root = self.state / "refs" / "roadmap" / "TauCetiRoadmap"
+        for area, core in (("MeasureTheory", True), ("CFSGStatement", False), ("ChevalleyGroups", False)):
+            (root / area).mkdir(parents=True, exist_ok=True)
+            (root / area / "metadata.toml").write_text("core = true\n" if core else 'topic = "math.GR"\n')
+        readme = "# MeasureTheory\n"
+        if prerequisite:
+            readme += "This roadmap takes [CFSGStatement](../CFSGStatement/README.md) as a prerequisite.\n"
+        (root / "MeasureTheory" / "README.md").write_text(readme)
+        (root / "CFSGStatement" / "README.md").write_text("# CFSGStatement\n")
+        for context in (
+            patch.object(work, "roadmap_areas", return_value=["MeasureTheory", "CFSGStatement", "ChevalleyGroups"]),
+            patch.object(work, "roadmap_core_areas", return_value=frozenset({"MeasureTheory"})),
+            patch.object(work, "random_roadmap_area", return_value="MeasureTheory"),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def test_automatic_round_does_not_resume_a_parked_non_core_area(self):
+        # Parked under --roadmap-only CFSGStatement, then the worker restarts with defaults and
+        # only MeasureTheory marked core. The automatic round draws MeasureTheory and must not
+        # resume the non-core CFSGStatement commit.
+        parked = self.parked_for_resume("CFSGStatement")
+        self.core_checkout()
+        prompt, guard = self.auto_goal_round()
+        guard.assert_not_called()
+        self.assertNotIn("You are resuming a pull request", prompt)
+        self.assertTrue(parked.path.exists())
+        self.assertEqual(json.loads((parked.path / "record.json").read_text())["checked_at"], 0)
+
+    def test_all_roadmaps_lets_an_automatic_round_resume_a_non_core_area(self):
+        self.parked_for_resume("CFSGStatement")
+        self.core_checkout()
+        with patch.dict(os.environ, {"TAUCETI_ALL_ROADMAPS": "1"}):
+            prompt, guard = self.auto_goal_round()
+        guard.assert_called_once()
+        self.assertIn("You are resuming a pull request", prompt)
+
+    def test_automatic_round_resumes_a_non_core_prerequisite_of_a_core_roadmap(self):
+        self.parked_for_resume("CFSGStatement")
+        self.core_checkout(prerequisite=True)
+        prompt, guard = self.auto_goal_round()
+        guard.assert_called_once()
+        self.assertIn("You are resuming a pull request", prompt)
 
 
 def installed_toolchain():

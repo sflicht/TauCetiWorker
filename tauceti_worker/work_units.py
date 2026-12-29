@@ -5259,6 +5259,44 @@ def authoring_claim_lease() -> int:
     return max(ROUND_TIMEOUT, CLAIM_TTL_S)
 
 
+# Roadmap READMEs assign preliminary work to another canonical roadmap with a relative link.
+_ROADMAP_README_LINK = re.compile(r"\]\(\.\./([A-Za-z0-9][A-Za-z0-9_-]*)/README\.md\)")
+
+
+def core_prerequisite_areas(root: Path, core: frozenset[str]) -> frozenset[str]:
+    """Non-core roadmaps a current core README links as another canonical roadmap.
+
+    Ordinary core selection draws only core areas; the prompt then lets the agent switch to a
+    prerequisite those READMEs assign elsewhere, and that prerequisite need not be core. Resume
+    uses the same checkout and the same README links."""
+    found = set()
+    for area in core:
+        try:
+            text = (Path(root) / area / "README.md").read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for linked in _ROADMAP_README_LINK.findall(text):
+            if linked not in core and (Path(root) / linked).is_dir():
+                found.add(linked)
+    return frozenset(found)
+
+
+def automatic_resume_areas(w, root: Path) -> frozenset[str] | None:
+    """Designated areas an automatic round may resume, or None when any area is allowed.
+
+    Matches ordinary core selection: `--all-roadmaps`, or a repository that marks no roadmap core,
+    leaves every area eligible. Otherwise the current core areas stay resumable, and so do the
+    non-core roadmaps those core READMEs link as prerequisites. A fleet focus names its own areas."""
+    if all_roadmaps():
+        return None
+    core = core_areas(root)
+    if not core:
+        return None
+    from .fleet_capacity import roadmap_focus
+
+    return frozenset(core | core_prerequisite_areas(root, core) | set(roadmap_focus(w.cfg.wid)))
+
+
 def parking_text(handoff: Path, wid: str) -> str:
     """The roadmap prompt's parking paragraph: the one way a finished commit may outlive its round
     without being pushed (tauceti_worker/roadmap_parking.py)."""
@@ -5288,17 +5326,19 @@ def _capture_parking(w, base: str, area: str) -> None:
         log(f"roadmap parking: {why}" if parked is not None else f"roadmap parking: not parked: {why}")
 
 
-def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, base: str):
+def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, base: str, allowed_areas=None):
     """Choose one parked commit to resume this round, applied on the prepared base as a new branch.
 
     Cheap host checks come first, and no agent is launched unless all pass: the record belongs to
-    this repository and to this round's designated area (any area when the round is unrestricted),
-    its target is not in `skip` (the caller passes the round's effective skip list, without an
-    explicitly selected area that --roadmap-skip also names), no open or merged pull request
-    carries its marker, the patch still applies to current main, the `sources` guard that blocked it
-    now passes, and its authoring claim can be taken. At most one record's guard is rechecked per
-    round, and a recheck is recorded before it runs. Returns the record, or None with the checkout
-    exactly as prepared; Die when the prepared checkout cannot be restored."""
+    this repository and to this round's designated area (any area when the round is unrestricted;
+    an automatic core-constrained round passes `allowed_areas`, the current core areas and the
+    non-core prerequisites their READMEs name), its target is not in `skip` (the caller passes the
+    round's effective skip list, without an explicitly selected area that --roadmap-skip also names),
+    no open or merged pull request carries its marker, the patch still applies to current main, the
+    `sources` guard that blocked it now passes, and its authoring claim can be taken. At most one
+    record's guard is rechecked per round, and a recheck is recorded before it runs. Returns the
+    record, or None with the checkout exactly as prepared; Die when the prepared checkout cannot
+    be restored."""
     from .config import SourceUnavailable
 
     checkout = w.cfg.checkout
@@ -5307,7 +5347,11 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
         name = f"{focus}/{ident}"
         if parked.record.get("repository") != TAUCETI or focus in skip:
             continue
-        if not unrestricted and parked.record.get("area") != area:
+        designated_area = parked.record.get("area")
+        if allowed_areas is not None:
+            if designated_area not in allowed_areas:
+                continue
+        elif not unrestricted and designated_area != area:
             continue
         item = TargetItem(focus, ident, "open", "")
         source = _target_reads(w.gh)
@@ -5591,10 +5635,15 @@ other contributors' claims, or the hard rules of the repo.
         # As in the prompt above, an explicitly selected area wins over the same area in --roadmap-skip.
         # A goal whose lists are unavailable falls back to one of the goal's areas. That round is
         # pinned to the fallback area; the original auto/any selection must not resume parked work
-        # from outside the goal.
+        # from outside the goal. An automatic round without a goal still keeps to the current core
+        # selection, including non-core prerequisites those core READMEs name, unless --all-roadmaps.
         effective_skip = [a for a in skip if a != only]
         unrestricted = designated in ("any", "auto", "") and goal_name is None
-        parked = resume_parked_roadmap(w, effective_skip, only, unrestricted, base)
+        allowed_areas = None
+        if unrestricted:
+            allowed_areas = automatic_resume_areas(w, refs / "roadmap" / roadmap_dir_name)
+            unrestricted = allowed_areas is None
+        parked = resume_parked_roadmap(w, effective_skip, only, unrestricted, base, allowed_areas)
     handoff = roadmap_parking.reset_handoff(w.cfg.state)
     prompt = fill_prompt(
         HERE / "prompts" / "roadmap.md",
