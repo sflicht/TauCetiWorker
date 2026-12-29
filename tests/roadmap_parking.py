@@ -137,7 +137,7 @@ class Capture(Fixture):
         self.assertEqual(r["changed"], [NEW_FILE])
         self.assertEqual(r["launches"], 0)
         self.assertEqual(parked.body.read_text(), BODY)
-        self.assertIn(f"+++ b/{NEW_FILE}", parked.patch.read_text())
+        self.assertEqual(parked.blob(0).read_text(), "theorem x : True := trivial\n")
         self.assertIn("feat: big cell", parked.message.read_text())
         self.assertIn("doc.verso", r["reason"])
         self.assertFalse(rp.handoff_dir(self.state).exists(), "a request is consumed once")
@@ -256,7 +256,7 @@ class Capture(Fixture):
         self.request()
         parked, why = self.capture()
         self.assertIsNotNone(parked, why)
-        self.assertIn(b"\r\n", parked.patch.read_bytes())
+        self.assertIn(b"\r\n", parked.blob(0).read_bytes())
         git(self.co, "checkout", "-q", "-f", "main")
         self.assertEqual(rp.apply(self.co, parked), "applied")
         self.assertEqual((self.co / NEW_FILE).read_bytes(), payload.encode())
@@ -273,7 +273,7 @@ class Lifecycle(Fixture):
         self.assertEqual(rp.candidates(self.state, now=now + rp.RECHECK_S + 1), [])
         kept = rp.root(self.state) / "expired" / parked.path.name
         self.assertEqual(json.loads((kept / "record.json").read_text())["retired_because"], "exhausted")
-        self.assertTrue((kept / "change.patch").is_file())
+        self.assertTrue((kept / "message.txt").is_file())
 
     def test_expiry(self):
         parked = self.park()
@@ -290,14 +290,14 @@ class Lifecycle(Fixture):
         )
         kept = rp.root(self.state) / "quarantine" / parked.path.name
         self.assertTrue((kept / "record.json").is_file())
-        self.assertTrue((kept / "change.patch").is_file())
+        self.assertTrue((kept / "message.txt").is_file())
         self.assertTrue(any("damaged record" in line for line in logs))
 
     def test_a_record_missing_its_body_is_quarantined(self):
         parked = self.park()
         parked.body.unlink()
         self.assertEqual(rp.candidates(self.state, now=parked.record["created_at"] + rp.RECHECK_S + 1), [])
-        self.assertTrue((rp.root(self.state) / "quarantine" / parked.path.name / "change.patch").is_file())
+        self.assertTrue((rp.root(self.state) / "quarantine" / parked.path.name / "message.txt").is_file())
 
     def test_stray_directories_are_ignored_not_quarantined(self):
         parked = self.park()
@@ -504,7 +504,7 @@ class Resume(Fixture):
         self.assertEqual(git(self.co, "symbolic-ref", "--short", "HEAD"), "main")
         self.assertEqual(git(self.co, "rev-parse", "HEAD"), self.main)
         kept = json.loads((rp.root(self.state) / "expired" / self.parked.path.name / "record.json").read_text())
-        self.assertEqual(kept["retired_because"], "integrated")
+        self.assertEqual(kept["retired_because"], "superseded")
 
     def test_incomplete_merged_listing_defers_when_absence_is_unproven(self):
         self.gh.merged_prs.return_value = MergedPRs(
@@ -535,16 +535,7 @@ class Resume(Fixture):
         self.assertTrue(self.parked.path.exists())
 
     def test_unexpected_replay_topology_is_quarantined(self):
-        patch = self.parked.patch.read_text()
-        git(self.co, "checkout", "-q", "-f", "main")
-        second = self.co / "TauCeti/Algebra/Chevalley/Second.lean"
-        second.parent.mkdir(parents=True, exist_ok=True)
-        second.write_text("theorem y : True := trivial\n")
-        git(self.co, "checkout", "-q", "-b", f"roadmap/second-{WID}")
-        git(self.co, "add", "-A")
-        git(self.co, "commit", "-qm", "second")
-        self.parked.patch.write_text(patch + git(self.co, "format-patch", "-1", "--stdout"))
-        git(self.co, "checkout", "-q", "-f", "main")
+        self.parked.blob(0).write_bytes(b"theorem y : True := trivial\n")
         parked, check = self.resume()
         self.assertIsNone(parked)
         check.assert_not_called()
@@ -1285,7 +1276,7 @@ class Round(Fixture):
 
     def test_mutated_patch_is_quarantined_before_replay(self):
         parked = self.parked_for_resume("CFSGStatement")
-        parked.patch.write_bytes(parked.patch.read_bytes().replace(b"theorem x", b"theorem y"))
+        parked.blob(0).write_bytes(parked.blob(0).read_bytes().replace(b"theorem x", b"theorem y"))
         prompts = []
         self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
         with patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))):
@@ -1295,7 +1286,7 @@ class Round(Fixture):
 
     def test_missing_digest_is_quarantined(self):
         parked = self.parked_for_resume("CFSGStatement")
-        parked.record.pop("patch_sha256")
+        parked.record.pop("snapshot_sha256")
         parked.save()
         prompts = []
         self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
@@ -1353,8 +1344,8 @@ class Round(Fixture):
 
     def test_unreadable_patch_defers_without_quarantine(self):
         parked = self.parked_for_resume("CFSGStatement")
-        parked.patch.chmod(0)
-        self.addCleanup(lambda: parked.patch.chmod(0o644) if parked.patch.exists() else None)
+        parked.blob(0).chmod(0)
+        self.addCleanup(lambda: parked.blob(0).chmod(0o644) if parked.blob(0).exists() else None)
         prompts = []
         self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
         self.assertEqual(self.round(), 0)
@@ -1435,7 +1426,7 @@ class Round(Fixture):
         self.assertIsNotNone(parked, why)
         git(self.co, "checkout", "-q", "-f", "main")
         self.assertEqual(rp.apply(self.co, parked), "applied")
-        self.assertTrue(rp.applied_commit(self.co, self.base))
+        self.assertTrue((self.co / path).is_file())
 
     def test_hold_lookup_failure_restores_main(self):
         self.parked_for_resume("CFSGStatement")
@@ -1639,6 +1630,148 @@ class Round(Fixture):
         self.worker.claims.release.assert_called()
         self.assertNotIn("You are resuming a pull request", prompts[0])
         self.assertTrue(parked.path.exists())
+
+    def test_repeated_namespace_is_not_replayed_onto_a_moved_main(self):
+        shared = "theorem a : True := trivial\ntheorem b : True := trivial\ntheorem c : True := trivial\n"
+        path = self.co / "TauCeti/Algebra/Chevalley/Namespaces.lean"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"namespace First\n{shared}end First\n\nnamespace Second\n{shared}end Second\n")
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "two namespaces")
+        self.base = git(self.co, "rev-parse", "HEAD")
+        git(self.co, "checkout", "-q", "-b", f"roadmap/namespaces-{WID}")
+        path.write_text(
+            f"namespace First\n{shared}theorem extra : True := trivial\nend First\n\nnamespace Second\n{shared}end Second\n"
+        )
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "feat: first extra")
+        self.request()
+        parked, why = self.capture()
+        self.assertIsNotNone(parked, why)
+        git(self.co, "checkout", "-q", "-f", "main")
+        path.write_text(path.read_text())  # main already has the authored file
+        (self.co / "TauCeti/Algebra/Chevalley/Namespaces.lean").write_text(
+            f"namespace First\n{shared}theorem extra : True := trivial\nend First\n\nnamespace Second\n{shared}end Second\n"
+        )
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "main already has First.extra")
+        parked.record["area"] = "CFSGStatement"
+        parked.record["checked_at"] = 0
+        parked.save()
+        self.worker.gh = SimpleNamespace(open_prs=Mock(return_value=[]), merged_prs=Mock(return_value=[]))
+        self.worker.claims = SimpleNamespace(begin_target_work=Mock(return_value=0))
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        with patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))):
+            self.assertEqual(self.round(), 0)
+        self.assertNotIn("You are resuming a pull request", prompts[0])
+        self.assertNotIn("theorem extra", path.read_text().split("namespace Second", 1)[1])
+        kept = json.loads((rp.root(self.state) / "expired" / parked.path.name / "record.json").read_text())
+        self.assertEqual(kept["retired_because"], "superseded")
+
+    def test_textconv_and_noprefix_do_not_change_the_snapshot(self):
+        git(self.co, "config", "diff.noprefix", "true")
+        parked = self.parked_for_resume("CFSGStatement")
+        self.assertEqual(rp.apply(self.co, parked), "applied")
+        self.assertEqual((self.co / NEW_FILE).read_text(), "theorem x : True := trivial\n")
+
+    def test_commit_hook_cannot_change_the_replayed_tree(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        hook = self.co / ".git" / "hooks" / "pre-commit"
+        hook.write_text(
+            "#!/bin/sh\necho 'theorem edited : True := trivial' > TauCeti/Algebra/Chevalley/BigCell.lean\ngit add TauCeti/Algebra/Chevalley/BigCell.lean\n"
+        )
+        hook.chmod(0o755)
+        self.assertEqual(rp.apply(self.co, parked), "applied")
+        self.assertEqual((self.co / NEW_FILE).read_text(), "theorem x : True := trivial\n")
+        self.assertEqual(git(self.co, "status", "--porcelain"), "")
+
+    def test_malformed_changed_list_is_quarantined_without_stopping_a_sibling(self):
+        bad = self.park()
+        bad.record["changed"] = ["TauCeti/A.lean", None]
+        bad.record["checked_at"] = 0
+        (bad.path / "record.json").write_text(json.dumps(bad.record))
+        git(self.co, "checkout", "-q", "-f", "main")
+        self.author(path="TauCeti/Algebra/Chevalley/Second.lean", branch=f"roadmap/second-{WID}")
+        self.request(body=BODY.replace("big-cell-multiplication", "second-target"))
+        second, why = self.capture()
+        self.assertIsNotNone(second, why)
+        git(self.co, "checkout", "-q", "-f", "main")
+        second.record["area"] = "CFSGStatement"
+        second.record["checked_at"] = 1
+        second.save()
+        due = rp.candidates(self.state, now=second.record["created_at"] + rp.RECHECK_S + 1)
+        self.assertEqual([p.key for p in due], [second.key])
+        self.assertTrue((rp.root(self.state) / "quarantine" / bad.path.name).is_dir())
+
+    def test_upstream_deletion_retires_as_superseded(self):
+        edited = "TauCeti/Algebra/Chevalley/Keep.lean"
+        (self.co / edited).parent.mkdir(parents=True, exist_ok=True)
+        (self.co / edited).write_text("theorem keep : True := trivial\n")
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "add keep")
+        self.base = git(self.co, "rev-parse", "HEAD")
+        git(self.co, "checkout", "-q", "-b", f"roadmap/edit-{WID}")
+        (self.co / edited).write_text("theorem keep : True := trivial\ntheorem more : True := trivial\n")
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "edit keep")
+        self.request()
+        parked, why = self.capture()
+        self.assertIsNotNone(parked, why)
+        git(self.co, "checkout", "-q", "-f", "main")
+        (self.co / edited).unlink()
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "main deletes keep")
+        parked.record["area"] = "CFSGStatement"
+        parked.record["checked_at"] = 0
+        parked.save()
+        self.worker.gh = SimpleNamespace(open_prs=Mock(return_value=[]), merged_prs=Mock(return_value=[]))
+        self.worker.claims = SimpleNamespace(begin_target_work=Mock(return_value=0))
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        with patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))):
+            self.assertEqual(self.round(), 0)
+        self.assertNotIn("You are resuming a pull request", prompts[0])
+        kept = json.loads((rp.root(self.state) / "expired" / parked.path.name / "record.json").read_text())
+        self.assertEqual(kept["retired_because"], "superseded")
+
+    def test_hash_subject_survives_commit_cleanup(self):
+        git(self.co, "config", "commit.cleanup", "strip")
+        git(self.co, "checkout", "-q", "-b", f"roadmap/big-cell-{WID}")
+        (self.co / NEW_FILE).parent.mkdir(parents=True, exist_ok=True)
+        (self.co / NEW_FILE).write_text("theorem x : True := trivial\n")
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "--cleanup=verbatim", "-qm", "#123 Fix a lemma")
+        self.request()
+        parked, why = self.capture()
+        self.assertIsNotNone(parked, why)
+        self.assertTrue(parked.message.read_bytes().startswith(b"#123 Fix a lemma"))
+        git(self.co, "checkout", "-q", "-f", "main")
+        self.assertEqual(rp.apply(self.co, parked), "applied")
+        self.assertTrue(git(self.co, "log", "-1", "--format=%s").startswith("#123 Fix a lemma"))
+
+    def test_publication_ref_retires_before_another_launch(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        git(self.co, "update-ref", f"refs/tauceti/published/scope/old/roadmap/big-cell-r2-{WID}", self.base)
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        with patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))):
+            self.assertEqual(self.round(), 0)
+        self.assertNotIn("You are resuming a pull request", prompts[0])
+        kept = json.loads((rp.root(self.state) / "expired" / parked.path.name / "record.json").read_text())
+        self.assertEqual(kept["retired_because"], "published")
+
+    def test_tag_named_main_does_not_detach_restore(self):
+        self.parked_for_resume("CFSGStatement")
+        git(self.co, "tag", "main")
+        before = git(self.co, "rev-parse", "HEAD")
+        with patch.object(rp, "sources_check", Mock(return_value=(1, "blocked"))):
+            prompts = []
+            self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+            self.assertEqual(self.round(), 0)
+        self.assertEqual(git(self.co, "symbolic-ref", "HEAD"), "refs/heads/main")
+        self.assertEqual(git(self.co, "rev-parse", "HEAD"), before)
+        self.assertNotIn("You are resuming a pull request", prompts[0])
 
 
 def installed_toolchain():

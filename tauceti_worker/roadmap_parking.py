@@ -1,34 +1,7 @@
-"""Park a finished roadmap commit that a local source guard blocked, and resume it once it passes.
+"""Park a finished roadmap commit blocked by a local source guard, and resume it once that guard passes.
 
-A roadmap round is all-or-nothing: `prepare_checkout` discards whatever the previous round left
-unpushed. That is right for unfinished work, but wrong for one case seen in production. On 3 and
-4 Dec 2026 two rounds finished their mathematics (whole-library build and local axiom check green)
-and then could not push, because the installed TauCetiTools source guard rejected
-`set_option doc.verso true` in `TauCeti/Algebra/Lie/FullCartan.lean`, a line already on main
-that the repository permits. "Never push red" is the correct rule, so each agent kept its commit
-somewhere ad hoc, released its claim and stopped; nothing ever came back to that work, and each
-round had cost two to three hours of subscription quota. After the guard was fixed, the same
-commits verified cleanly.
-
-This module gives that situation a narrow, checked path instead:
-
-- `capture` runs on the host after an ordinary roadmap round that published nothing and whose
-  agent left a PR body in the round's handoff directory. It keeps the commit only when the host can
-  see the failure is outside the change: exactly one commit on the round's base, touching only
-  library files, carrying exactly one target marker, and the cheap `sources` phase of the shared
-  local checks (seconds; no build) fails citing only files the commit does not change. That is evidence of
-  an unchanged diagnostic location, not proof of causality; it is enough because resuming still
-  needs the full local verification to pass.
-- `candidates` lists parked records, retiring expired or exhausted ones to `expired/` (never
-  deleting retained work), and rate-limits rechecks.
-- The worker (`work_units.resume_parked_roadmap`) applies a record's patch on fresh main, reruns
-  the same `sources` phase, and only when it now passes and the target is neither open, landed nor
-  claimed, launches a short agent session with prompts/roadmap-resume.md, which runs the full local
-  verification and publishes through the normal wrappers. `settle` removes the record once its
-  branch is published.
-
-No gate is relaxed: parking never publishes anything, and a resumed commit must pass every phase
-of the local verification, then CI, like any other PR.
+Capture stores exact library file snapshots. Resume rebuilds those snapshots with Git plumbing
+only when every captured path still matches its recorded base blob. See docs/roadmap-parking.md.
 """
 
 from __future__ import annotations
@@ -50,10 +23,10 @@ from pathlib import Path
 from .runtime_status import atomic_json
 from .targets import _markers, valid_target_slug
 
-SCHEMA = "tauceti-roadmap-parked/v1"
-MAX_AGE_S = 7 * 86400  # a week of main moving on is long enough; older records go to manual recovery
-MAX_LAUNCHES = 2  # agent sessions spent resuming one record; gate rechecks themselves are free
-RECHECK_S = 3600  # how often a still-blocked record's guard is rechecked (a few seconds each time)
+SCHEMA = "tauceti-roadmap-parked/v2"
+MAX_AGE_S = 7 * 86400
+MAX_LAUNCHES = 2
+RECHECK_S = 3600
 SOURCES_TIMEOUT_S = 900
 LIBRARY_PREFIX = "TauCeti/"
 WILDCARDS = frozenset({"", "any", "auto"})
@@ -63,13 +36,11 @@ _RECORD_STRINGS = ("repository", "worker", "branch", "base", "head")
 _OBJECT_ID = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _MAX_TIMESTAMP = 1e12
-# The source guards cite `<path>:<line>: ...` (check_source_options, check-imports) or raise
-# `local-checks: <path>: ...` (the roadmap/review import boundary).
+_MAX_DEPTH = 32
 _CITED = re.compile(r"^(?:local-checks: )?(?P<path>[^\s:][^:\n]*\.lean)(?::\d+)?: ")
-# What a failing `sources` run prints besides its findings.
 _PROGRESS = ("scope: ", "check-imports: all local imports exist")
-# How `git apply` reports a patch that no longer fits, as opposed to a lock, disk or identity error.
-_CONFLICT = re.compile(r"patch does not apply|patch failed|error:.*apply|does not match index", re.I)
+_FILE_MODES = frozenset({"100644", "100755", "120000"})
+_GIT = ("git", "-c", "core.attributesFile=/dev/null", "-c", "core.quotepath=false")
 
 
 def root(state: Path) -> Path:
@@ -77,12 +48,10 @@ def root(state: Path) -> Path:
 
 
 def handoff_dir(state: Path) -> Path:
-    """The parking handoff root. Each eligible round gets its own directory under this path."""
     return root(state) / "handoff"
 
 
 def reset_handoff(state: Path) -> Path:
-    """An empty shared handoff, kept for direct capture tests. Production rounds use `prepare_handoff`."""
     path = handoff_dir(state)
     shutil.rmtree(path, ignore_errors=True)
     path.mkdir(parents=True, exist_ok=True)
@@ -90,10 +59,6 @@ def reset_handoff(state: Path) -> Path:
 
 
 def prepare_handoff(state: Path, token: str) -> Path | None:
-    """A fresh, empty handoff for one eligible authoring round. None when it cannot be prepared.
-
-    A reused path is removed and confirmed empty. Failure disables capture for this round; it never
-    raises into a round whose parking offer is optional."""
     if not token or "/" in token or token in {".", ".."}:
         return None
     path = handoff_dir(state) / token
@@ -101,30 +66,23 @@ def prepare_handoff(state: Path, token: str) -> Path | None:
         if path.exists():
             shutil.rmtree(path)
         path.mkdir(parents=True, exist_ok=False)
-        if any(path.iterdir()):
-            return None
+        return None if any(path.iterdir()) else path
     except OSError:
         return None
-    return path
 
 
 def concrete_area(value: object) -> str | None:
-    """A real roadmap directory name, never a wildcard such as `any` or `auto`."""
     if isinstance(value, str) and value not in WILDCARDS and _AREA.fullmatch(value):
         return value
     return None
 
 
 def release_handoff(path: Path | None) -> None:
-    """Remove an unused empty handoff. A request left for recovery is kept."""
-    if path is None:
-        return
     try:
-        if path.is_dir() and not any(path.iterdir()):
+        if path is not None and path.is_dir() and not any(path.iterdir()):
             path.rmdir()
-            parent = path.parent
-            if parent.is_dir() and not any(parent.iterdir()):
-                parent.rmdir()
+            if path.parent.is_dir() and not any(path.parent.iterdir()):
+                path.parent.rmdir()
     except OSError:
         return
 
@@ -139,6 +97,23 @@ def bounded_timestamp(value: object) -> bool:
     return math.isfinite(number) and 0 <= number <= _MAX_TIMESTAMP
 
 
+def _encodable(value: object) -> bool:
+    try:
+        return isinstance(value, str) and bool(value) and bool(value.encode("utf-8", "surrogateescape") or True)
+    except UnicodeEncodeError:
+        return False
+
+
+def _too_deep(value: object, depth: int = 0) -> bool:
+    if depth > _MAX_DEPTH:
+        return True
+    if isinstance(value, dict):
+        return any(_too_deep(item, depth + 1) for item in value.values())
+    if isinstance(value, list):
+        return any(_too_deep(item, depth + 1) for item in value)
+    return False
+
+
 @dataclass
 class Parked:
     path: Path
@@ -149,10 +124,6 @@ class Parked:
         return self.record["focus"], self.record["id"]
 
     @property
-    def patch(self) -> Path:
-        return self.path / "change.patch"
-
-    @property
     def message(self) -> Path:
         return self.path / "message.txt"
 
@@ -160,31 +131,37 @@ class Parked:
     def body(self) -> Path:
         return self.path / "body.md"
 
+    def blob(self, index: int) -> Path:
+        return self.path / "files" / f"{index:04d}"
+
     def save(self) -> None:
-        atomic_json(self.path / "record.json", self.record)
+        try:
+            atomic_json(self.path / "record.json", self.record)
+        except RecursionError as error:
+            raise OSError("cannot serialize parking record") from error
+
+
+def _run(checkout: Path, *args, env=None, data=None) -> subprocess.CompletedProcess:
+    return subprocess.run([*_GIT, "-C", str(checkout), *args], capture_output=True, check=False, env=env, input=data)
 
 
 def _git(checkout: Path, *args, check=True, env=None) -> str:
-    result = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, text=True, check=False, env=env)
+    result = _run(checkout, *args, env=env)
     if check and result.returncode:
-        raise subprocess.CalledProcessError(result.returncode, args, result.stdout, result.stderr)
-    return result.stdout.strip()
+        stdout = result.stdout.decode("utf-8", "surrogateescape")
+        stderr = result.stderr.decode("utf-8", "surrogateescape")
+        raise subprocess.CalledProcessError(result.returncode, args, stdout, stderr)
+    return result.stdout.decode("utf-8", "surrogateescape").strip()
 
 
-def _git_bytes(checkout: Path, *args) -> bytes:
-    result = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, check=False)
+def _git_bytes(checkout: Path, *args, env=None, data=None) -> bytes:
+    result = _run(checkout, *args, env=env, data=data)
     if result.returncode:
         raise subprocess.CalledProcessError(result.returncode, args, result.stdout, result.stderr)
     return result.stdout
 
 
 def sources_check(checkout: Path, base: str, *, runner=subprocess.run) -> tuple[int, str]:
-    """Run only the `sources` phase of the shared local checks (import, option and boundary guards;
-    Lean's header parser at most, no build) against `base`, as the agent's `verify` would have. Returns (exit, output).
-
-    The host calls TauCetiTools in isolated mode (`-I`), not through `tauceti-local-checks`, whose
-    `python -c` child would put the checkout first on `sys.path`: an agent-written module there must
-    not be able to stand in for the installed checks."""
     argv = [
         sys.executable,
         "-I",
@@ -207,8 +184,6 @@ def sources_check(checkout: Path, base: str, *, runner=subprocess.run) -> tuple[
 
 
 def guard_findings(output: str, checkout: Path) -> set[str] | None:
-    """Library files the guard output names, relative to the checkout, or None when any line of the
-    output is not a recognized guard finding or progress line (a mixed or unexpected failure)."""
     cited = set()
     top = Path(checkout).resolve()
     for line in output.splitlines():
@@ -221,26 +196,47 @@ def guard_findings(output: str, checkout: Path) -> set[str] | None:
         try:
             relative = (path.resolve() if path.is_absolute() else (top / path).resolve()).relative_to(top)
         except ValueError:
-            return None  # a finding outside the checkout is not a library-source finding
+            return None
         cited.add(relative.as_posix())
     return cited
 
 
-def _changed(checkout: Path, base: str) -> list[str]:
-    """Paths the commit changes, unquoted (`-z`), so non-ASCII names compare with guard output."""
-    raw = subprocess.run(
-        ["git", "-C", str(checkout), "diff", "--name-only", "--no-renames", "-z", base, "HEAD"],
-        capture_output=True,
-        check=True,
-    ).stdout
-    return sorted(os.fsdecode(p) for p in raw.split(b"\0") if p)
+def _tree(checkout: Path, rev: str) -> dict[str, tuple[str, str, str]]:
+    """path -> (mode, type, oid) from `ls-tree -r -z`, never from a porcelain diff."""
+    raw = _git_bytes(checkout, "ls-tree", "-r", "-z", rev)
+    entries = {}
+    for item in raw.split(b"\0"):
+        if not item:
+            continue
+        meta, path = item.split(b"\t", 1)
+        mode, kind, oid = meta.decode("ascii").split()
+        entries[os.fsdecode(path)] = (mode, kind, oid)
+    return entries
 
 
 def _exists(checkout: Path, base: str, path: str) -> bool:
-    return (
-        subprocess.run(["git", "-C", str(checkout), "cat-file", "-e", f"{base}:{path}"], capture_output=True).returncode
-        == 0
-    )
+    return _run(checkout, "cat-file", "-e", f"{base}:{path}").returncode == 0
+
+
+def _commit_message(checkout: Path, head: str) -> bytes:
+    raw = _git_bytes(checkout, "cat-file", "commit", head)
+    parts = raw.split(b"\n\n", 1)
+    return parts[1] if len(parts) == 2 else b""
+
+
+def snapshot_digest(entries: list[dict], blobs: list[bytes | None], message: bytes) -> str:
+    digest = hashlib.sha256()
+    for entry, blob in zip(entries, blobs, strict=True):
+        digest.update(entry["path"].encode("utf-8", "surrogateescape"))
+        digest.update(b"\0")
+        digest.update(str(entry["base"]).encode())
+        digest.update(b"\0")
+        digest.update(str(entry["mode"]).encode())
+        digest.update(b"\0")
+        digest.update(b"absent" if blob is None else hashlib.sha256(blob).hexdigest().encode())
+        digest.update(b"\0")
+    digest.update(message)
+    return digest.hexdigest()
 
 
 def capture(
@@ -255,7 +251,6 @@ def capture(
     now=None,
     handoff: Path | None = None,
 ) -> tuple[Parked | None, str]:
-    """Retain this round's blocked commit if the request is valid. Returns (record, reason)."""
     handoff = Path(handoff) if handoff is not None else handoff_dir(state)
     body_file = handoff / "body.md"
     if not body_file.is_file():
@@ -265,9 +260,13 @@ def capture(
         head = _git(checkout, "rev-parse", "HEAD")
         parents = _git(checkout, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
         dirty = _git(checkout, "status", "--porcelain", "--untracked-files=all")
-        changed = _changed(checkout, base)
-    except (OSError, subprocess.CalledProcessError) as error:
+        before, after = _tree(checkout, base), _tree(checkout, head)
+        changed = sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
         return None, f"cannot read the checkout ({error})"
+    recorded = concrete_area(area)
+    body = body_file.read_text(errors="replace")
+    markers = list(_markers(body)) if body.strip() else []
     if not (branch.startswith("roadmap/") and branch.endswith(f"-{wid}")):
         return None, f"HEAD is on {branch!r}, not this worker's roadmap/<slug>-{wid} branch"
     if parents != [base]:
@@ -276,24 +275,21 @@ def capture(
         return None, "the checkout has uncommitted or untracked changes"
     if not changed or any(not p.startswith(LIBRARY_PREFIX) for p in changed):
         return None, f"the commit must change only {LIBRARY_PREFIX} files"
-    recorded = concrete_area(area)
     if recorded is None:
         return None, "parking needs the concrete roadmap this round pinned or drew"
-    body = body_file.read_text(errors="replace")
     if not body.strip():
         return None, "the parking request body is empty"
-    markers = list(_markers(body))
     if len(markers) != 1:
         return None, f"the PR body needs exactly one tauceti-target marker (found {len(markers)})"
     (focus, ident), _marker = markers[0]
     if concrete_area(focus) is None or not valid_target_slug(ident):
         return None, "the target marker needs a concrete roadmap and a valid target id"
     rc, output = sources_check(checkout, base, runner=runner)
+    cited = guard_findings(output, checkout) if rc not in (0, 75) else None
     if rc == 0:
         return None, "the sources guard passes; nothing is blocking this commit"
     if rc == 75:
         return None, "the sources guard could not run (resources or environment); not parking"
-    cited = guard_findings(output, checkout)
     if cited is None:
         return None, "the sources guard printed something other than library-file findings"
     if not cited:
@@ -306,6 +302,27 @@ def capture(
             None,
             f"the sources guard cites files that are not tracked library files on the base: {', '.join(untracked)}",
         )
+    entries, blobs = [], []
+    try:
+        for path in changed:
+            old, new = before.get(path), after.get(path)
+            if (old and (old[1] != "blob" or old[0] not in _FILE_MODES)) or (
+                new and (new[1] != "blob" or new[0] not in _FILE_MODES)
+            ):
+                return None, "parking stores only regular library files, executables and symlinks"
+            blob = None if new is None else _git_bytes(checkout, "cat-file", "blob", new[2])
+            entries.append(
+                {
+                    "path": path,
+                    "base": "absent" if old is None else old[2],
+                    "mode": "absent" if new is None else new[0],
+                    "post": "absent" if new is None else "blob",
+                }
+            )
+            blobs.append(blob)
+        message = _commit_message(checkout, head)
+    except (OSError, subprocess.CalledProcessError) as error:
+        return None, f"cannot read the captured files ({error})"
     now = time.time() if now is None else now
     record = dict(
         schema=SCHEMA,
@@ -318,24 +335,23 @@ def capture(
         base=base,
         head=head,
         changed=changed,
+        files=entries,
         blocked_by=dict(phase="sources", cited=sorted(cited), excerpt=output[-2000:]),
         reason=(handoff / "reason.txt").read_text(errors="replace")[:500] if (handoff / "reason.txt").is_file() else "",
         created_at=now,
         checked_at=now,
         launches=0,
+        snapshot_sha256=snapshot_digest(entries, blobs, message),
     )
     parked_dir = root(state) / "parked"
     parked_dir.mkdir(parents=True, exist_ok=True)
     final = parked_dir / f"{int(now)}-{uuid.uuid4().hex[:8]}"
     with tempfile.TemporaryDirectory(prefix=".pending-", dir=parked_dir) as tmp:
         staged = Path(tmp) / "record"
-        staged.mkdir()
-        patch = _git_bytes(checkout, "diff", "--binary", "--full-index", base, head)
-        message = _git_bytes(checkout, "log", "-1", "--format=%B", head)
-        paths = sorted(changed)
-        record["changed"] = paths
-        record["patch_sha256"] = payload_digest(patch, message, paths)
-        (staged / "change.patch").write_bytes(patch)
+        (staged / "files").mkdir(parents=True)
+        for index, blob in enumerate(blobs):
+            if blob is not None:
+                (staged / "files" / f"{index:04d}").write_bytes(blob)
         (staged / "message.txt").write_bytes(message)
         (staged / "body.md").write_text(body)
         atomic_json(staged / "record.json", record)
@@ -344,54 +360,68 @@ def capture(
     return Parked(final, record), f"parked {focus}/{ident} ({head[:12]}), blocked by {', '.join(sorted(cited))}"
 
 
+def _valid_files(path: Path, record: dict) -> list[bytes | None] | None:
+    files = record.get("files")
+    paths = record.get("changed")
+    listed = (
+        [item.get("path") if isinstance(item, dict) else None for item in files] if isinstance(files, list) else None
+    )
+    if not isinstance(files, list) or not files or not isinstance(paths, list) or paths != listed:
+        return None
+    blobs = []
+    seen = []
+    for index, entry in enumerate(files):
+        if not isinstance(entry, dict):
+            return None
+        name, base, mode, post = entry.get("path"), entry.get("base"), entry.get("mode"), entry.get("post")
+        if not _encodable(name) or not name.startswith(LIBRARY_PREFIX):
+            return None
+        if base != "absent" and not (isinstance(base, str) and _OBJECT_ID.fullmatch(base)):
+            return None
+        blob_path = path / "files" / f"{index:04d}"
+        if post == "absent" and mode == "absent":
+            blobs.append(None)
+        elif post == "blob" and mode in _FILE_MODES and blob_path.is_file():
+            blobs.append(blob_path.read_bytes())
+        else:
+            return None
+        seen.append(name)
+    if seen != sorted(seen) or len(set(seen)) != len(seen):
+        return None
+    return blobs
+
+
 def _valid_record(path: Path, record: object) -> bool:
-    """Whether `record` and its files are complete enough to resume or retire."""
-    if not isinstance(record, dict) or record.get("schema") != SCHEMA:
+    if not isinstance(record, dict) or record.get("schema") != SCHEMA or _too_deep(record):
         return False
-    if concrete_area(record.get("area")) is None or concrete_area(record.get("focus")) is None:
-        return False
-    if not valid_target_slug(record.get("id")):
-        return False
-    for key in _RECORD_STRINGS:
-        if not isinstance(record.get(key), str) or not record.get(key):
-            return False
-    if not _OBJECT_ID.fullmatch(record["head"]) or not _OBJECT_ID.fullmatch(record["base"]):
-        return False
-    if not valid_resume_branch(record["branch"], record["worker"]):
-        return False
-    if not bounded_timestamp(record.get("created_at")):
-        return False
-    if "checked_at" in record and not bounded_timestamp(record.get("checked_at")):
-        return False
-    if "launches" not in record:
-        return False
-    launches = record.get("launches")
-    if not isinstance(launches, int) or isinstance(launches, bool) or launches < 0:
-        return False
-    blocked = record.get("blocked_by")
-    if not isinstance(blocked, dict) or blocked.get("phase") != "sources":
-        return False
-    cited = blocked.get("cited")
-    if not isinstance(cited, list) or not cited or any(not isinstance(item, str) or not item.strip() for item in cited):
-        return False
+    launches, blocked, digest = record.get("launches"), record.get("blocked_by"), record.get("snapshot_sha256")
+    cited = blocked.get("cited") if isinstance(blocked, dict) else None
     if (
-        not (path / "change.patch").is_file()
+        concrete_area(record.get("area")) is None
+        or concrete_area(record.get("focus")) is None
+        or not valid_target_slug(record.get("id"))
+        or any(not isinstance(record.get(key), str) or not record.get(key) for key in _RECORD_STRINGS)
+        or not _OBJECT_ID.fullmatch(record["head"])
+        or not _OBJECT_ID.fullmatch(record["base"])
+        or not valid_resume_branch(record["branch"], record["worker"])
+        or not bounded_timestamp(record.get("created_at"))
+        or ("checked_at" in record and not bounded_timestamp(record.get("checked_at")))
+        or not isinstance(launches, int)
+        or isinstance(launches, bool)
+        or launches < 0
+        or not isinstance(blocked, dict)
+        or blocked.get("phase") != "sources"
+        or not isinstance(cited, list)
+        or not cited
+        or any(not isinstance(item, str) or not item.strip() for item in cited)
         or not (path / "message.txt").is_file()
         or not (path / "body.md").is_file()
+        or not isinstance(digest, str)
+        or not _SHA256.fullmatch(digest)
     ):
         return False
-    paths = record.get("changed")
-    if (
-        not isinstance(paths, list)
-        or not paths
-        or paths != sorted(paths)
-        or any(not isinstance(item, str) or not item for item in paths)
-    ):
-        return False
-    digest = record.get("patch_sha256")
-    if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
-        return False
-    if payload_digest((path / "change.patch").read_bytes(), (path / "message.txt").read_bytes(), paths) != digest:
+    blobs = _valid_files(path, record)
+    if blobs is None or snapshot_digest(record["files"], blobs, (path / "message.txt").read_bytes()) != digest:
         return False
     try:
         body = (path / "body.md").read_text()
@@ -404,7 +434,6 @@ def _valid_record(path: Path, record: object) -> bool:
 
 
 def quarantine(path: Path, *, log=lambda _m: None) -> Path | None:
-    """Move a damaged record out of rotation, keeping its files for manual recovery."""
     dest_root = path.parent.parent / "quarantine"
     try:
         dest_root.mkdir(parents=True, exist_ok=True)
@@ -427,15 +456,12 @@ def _load(path: Path) -> Parked | None:
     try:
         if not _valid_record(path, record):
             return None
-    except RecursionError:
+    except (RecursionError, TypeError, UnicodeEncodeError, ValueError):
         return None
     return Parked(path, record)
 
 
 def retire(parked: Parked, reason: str) -> Path:
-    """Move a record out of rotation, keeping it for manual recovery.
-
-    The first retirement reason is kept. A later call only retries the move."""
     if not parked.record.get("retired_because"):
         parked.record.update(retired_at=time.time(), retired_because=reason)
         parked.save()
@@ -448,7 +474,6 @@ def retire(parked: Parked, reason: str) -> Path:
 
 
 def parked_present(state: Path, *, log=lambda _m: None) -> bool:
-    """Whether any parked record directory exists. Unreadable storage skips parking."""
     parked_dir = root(state) / "parked"
     try:
         if not parked_dir.is_dir():
@@ -460,21 +485,18 @@ def parked_present(state: Path, *, log=lambda _m: None) -> bool:
 
 
 def valid_resume_branch(branch: object, worker: object) -> bool:
-    """A stored roadmap branch: `roadmap/` family, this worker's suffix, and a legal Git ref."""
     if not isinstance(branch, str) or not isinstance(worker, str) or not worker:
         return False
     if not branch.startswith("roadmap/") or not branch.endswith(f"-{worker}") or any(c in branch for c in " \0\n\t"):
         return False
     try:
         branch.encode("utf-8")
-        worker.encode("utf-8")
     except UnicodeEncodeError:
         return False
     return subprocess.run(["git", "check-ref-format", "--branch", branch], capture_output=True).returncode == 0
 
 
 def candidates(state: Path, *, now=None, log=lambda _m: None) -> list[Parked]:
-    """Parked records due for a gate recheck, oldest first. Expired or exhausted ones are retired."""
     now = time.time() if now is None else now
     found = []
     parked_dir = root(state) / "parked"
@@ -532,9 +554,6 @@ def candidates(state: Path, *, now=None, log=lambda _m: None) -> list[Parked]:
 
 
 def resume_branch(checkout: Path, parked: Parked) -> str:
-    """A branch name no local ref holds yet: the original name first, then `-r<N>` per attempt,
-    inserted before the worker suffix so per-worker attribution still matches. Neither a create-only
-    push nor branch creation can then clobber an earlier attempt."""
     original = parked.record["branch"]
     suffix = f"-{parked.record.get('worker', '')}"
     stem = original[: -len(suffix)] if suffix != "-" and original.endswith(suffix) else original
@@ -548,12 +567,39 @@ def resume_branch(checkout: Path, parked: Parked) -> str:
 
 
 def _ref(checkout: Path, branch: str) -> bool:
-    return (
-        subprocess.run(
-            ["git", "-C", str(checkout), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"]
-        ).returncode
-        == 0
-    )
+    return _run(checkout, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0
+
+
+def _branch_family(parked: Parked) -> set[str]:
+    original = parked.record["branch"]
+    suffix = f"-{parked.record.get('worker', '')}"
+    stem = original[: -len(suffix)] if suffix != "-" and original.endswith(suffix) else original
+    names = {original}
+    if parked.record.get("resume_branch"):
+        names.add(parked.record["resume_branch"])
+    for attempt in range(2, MAX_LAUNCHES + 3):
+        names.add(f"{stem}-r{attempt}{suffix if stem != original else ''}")
+    return names
+
+
+def publication_seen(checkout: Path, parked: Parked) -> bool | None:
+    """True when a publication ref or remote branch for this record exists. None if the listing failed."""
+    names = _branch_family(parked)
+    try:
+        published = _git_bytes(checkout, "for-each-ref", "--format=%(refname)", "refs/tauceti/published")
+        remotes = _git_bytes(checkout, "for-each-ref", "--format=%(refname)", "refs/remotes")
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    for raw in published.splitlines():
+        ref = raw.decode("utf-8", "surrogateescape")
+        marker = "refs/tauceti/published/scope/"
+        if ref.startswith(marker) and "/" in ref[len(marker) :] and ref[len(marker) :].split("/", 1)[1] in names:
+            return True
+    for raw in remotes.splitlines():
+        ref = raw.decode("utf-8", "surrogateescape")
+        if ref.startswith("refs/remotes/") and "/" in ref[13:] and ref[13:].split("/", 1)[1] in names:
+            return True
+    return False
 
 
 class Unavailable(Exception):
@@ -561,16 +607,15 @@ class Unavailable(Exception):
 
 
 def head_state(checkout: Path) -> tuple[str | None, str]:
-    """(attached branch or None when detached, HEAD commit): what `restore` must put back."""
-    symbolic = subprocess.run(
-        ["git", "-C", str(checkout), "symbolic-ref", "-q", "--short", "HEAD"], capture_output=True, text=True
-    )
+    symbolic = _run(checkout, "symbolic-ref", "-q", "HEAD")
     if symbolic.returncode == 0:
-        branch = symbolic.stdout.strip() or None
+        ref = symbolic.stdout.decode("utf-8", "surrogateescape").strip()
+        branch = ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") else None
     elif symbolic.returncode == 1:
         branch = None
     else:
-        raise Unavailable(f"cannot read the checkout branch ({(symbolic.stderr or symbolic.stdout).strip()})")
+        detail = (symbolic.stderr or symbolic.stdout).decode("utf-8", "surrogateescape").strip()
+        raise Unavailable(f"cannot read the checkout branch ({detail})")
     try:
         head = _git(checkout, "rev-parse", "HEAD")
     except (OSError, subprocess.CalledProcessError) as error:
@@ -578,114 +623,107 @@ def head_state(checkout: Path) -> tuple[str | None, str]:
     return branch, head
 
 
-def apply(checkout: Path, parked: Parked) -> str:
-    """Apply the kept commit on the prepared HEAD, detached, so no branch moves.
+def _blob_oid(checkout: Path, rev: str, path: str) -> str | None:
+    result = _run(checkout, "ls-tree", "-z", rev, "--", path)
+    if result.returncode:
+        raise Unavailable("cannot read the prepared tree")
+    raw = result.stdout.split(b"\0", 1)[0]
+    if not raw:
+        return None
+    meta, _name = raw.split(b"\t", 1)
+    mode, kind, oid = meta.decode("ascii").split()
+    if kind != "blob":
+        return oid
+    return oid
 
-    Returns `applied` when the checkout now has exactly one new single-parent commit with a nonempty
-    diff, `integrated` when Git replayed the patch and HEAD's tree equals the prepared tree, `unexpected`
-    when replay succeeded with a different topology, and `conflict` when the patch no longer applies.
-    Unavailable for local trouble that says nothing about the patch."""
-    if subprocess.run(["git", "-C", str(checkout), "var", "GIT_COMMITTER_IDENT"], capture_output=True).returncode:
+
+def apply(checkout: Path, parked: Parked) -> str:
+    """Rebuild the captured files on HEAD with plumbing. Returns applied or superseded."""
+    if _run(checkout, "var", "GIT_COMMITTER_IDENT").returncode:
         raise Unavailable("git has no committer identity in this checkout")
     try:
-        _git(checkout, "checkout", "-q", "--detach")
-    except (OSError, subprocess.CalledProcessError) as error:
-        raise Unavailable(f"cannot detach the checkout ({error})") from error
-    before = _git(checkout, "rev-parse", "HEAD")
-    result = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(checkout),
-            "-c",
-            "apply.whitespace=nowarn",
-            "apply",
-            "--index",
-            "--whitespace=nowarn",
-            str(parked.patch),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode == 0:
-        try:
-            staged = _changed_index(checkout)
-        except (OSError, subprocess.CalledProcessError) as error:
-            raise Unavailable(f"cannot read the staged replay ({error})") from error
-        expected = list(parked.record.get("changed") or [])
-        if not staged and trees_equal(checkout, before):
-            return "integrated"
-        if staged != expected or any(not path.startswith(LIBRARY_PREFIX) for path in staged):
-            _git(checkout, "reset", "--hard", "-q", before)
+        before = _git(checkout, "rev-parse", "HEAD")
+        blobs = []
+        for index, entry in enumerate(parked.record["files"]):
+            current = _blob_oid(checkout, before, entry["path"])
+            expected = None if entry["base"] == "absent" else entry["base"]
+            if current != expected:
+                return "superseded"
+            blobs.append(None if entry["post"] == "absent" else parked.blob(index).read_bytes())
+        with tempfile.TemporaryDirectory(prefix="park-index-") as tmp:
+            env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+            _git(checkout, "read-tree", before, env=env)
+            for entry, blob in zip(parked.record["files"], blobs, strict=True):
+                if blob is None:
+                    _git(checkout, "update-index", "--force-remove", "--", entry["path"], env=env)
+                    continue
+                oid = _git_bytes(checkout, "hash-object", "-w", "--stdin", data=blob).decode().strip()
+                _git(
+                    checkout,
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    f"{entry['mode']},{oid},{entry['path']}",
+                    env=env,
+                )
+            tree = _git(checkout, "write-tree", env=env)
+        commit = _git(checkout, "commit-tree", tree, "-p", before, "-F", str(parked.message))
+        _git(checkout, "checkout", "-q", "--detach", commit)
+        if not _replay_matches(checkout, before, parked, blobs):
             return "unexpected"
-        try:
-            _git(checkout, "commit", "-q", "-F", str(parked.message))
-        except (OSError, subprocess.CalledProcessError) as error:
-            raise Unavailable(f"cannot commit the replayed change ({error})") from error
-        if applied_commit(checkout, before) and _changed(checkout, before) == expected:
-            return "applied"
-        if trees_equal(checkout, before):
-            return "integrated"
-        return "unexpected"
-    _git(checkout, "reset", "--hard", "-q", check=False)
-    reverse = subprocess.run(
-        ["git", "-C", str(checkout), "apply", "--check", "--reverse", str(parked.patch)],
-        capture_output=True,
-        text=True,
-    )
-    if reverse.returncode == 0:
-        return "integrated"
-    text = result.stdout + result.stderr
-    if _CONFLICT.search(text) or "already exists" in text:
-        return "conflict"
-    raise Unavailable(f"git apply failed for a reason other than a conflict: {text.strip()[-300:]}")
+        return "applied"
+    except Unavailable:
+        raise
+    except (OSError, subprocess.CalledProcessError, KeyError, TypeError) as error:
+        raise Unavailable(f"cannot rebuild the parked files ({error})") from error
 
 
-def applied_commit(checkout: Path, base: str) -> bool:
-    """Whether applying the patch left exactly one new single-parent commit with a nonempty diff."""
-    try:
-        head = _git(checkout, "rev-parse", "HEAD")
-        parents = _git(checkout, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
-    except (OSError, subprocess.CalledProcessError) as error:
-        raise Unavailable(f"cannot read the applied commit ({error})") from error
-    return head != base and parents == [base] and not trees_equal(checkout, base)
-
-
-def trees_equal(checkout: Path, base: str) -> bool:
-    """Whether HEAD and `base` name the same tree, the only safe already-integrated case."""
-    try:
-        return _git(checkout, "rev-parse", "HEAD^{tree}") == _git(checkout, "rev-parse", f"{base}^{{tree}}")
-    except (OSError, subprocess.CalledProcessError) as error:
-        raise Unavailable(f"cannot compare the applied tree ({error})") from error
+def _replay_matches(checkout: Path, base: str, parked: Parked, blobs: list[bytes | None]) -> bool:
+    before, after = _tree(checkout, base), _tree(checkout, "HEAD")
+    changed = sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
+    if changed != list(parked.record["changed"]):
+        return False
+    for entry, blob in zip(parked.record["files"], blobs, strict=True):
+        current = after.get(entry["path"])
+        if blob is None:
+            if current is not None:
+                return False
+            continue
+        if current is None or current[0] != entry["mode"]:
+            return False
+        if _git_bytes(checkout, "cat-file", "blob", current[2]) != blob:
+            return False
+    return True
 
 
 def restore(checkout: Path, state: tuple[str | None, str]) -> None:
-    """Put the checkout back exactly as prepared; raise Unavailable if that cannot be confirmed."""
     branch, head = state
     try:
-        rebase_apply = Path(_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "rebase-apply"))
-        if rebase_apply.exists():
-            _git(checkout, "am", "--abort")
-        _git(checkout, "reset", "--hard", "-q", head)
-        _git(checkout, "checkout", "-q", "-f", *(("--detach", head) if branch is None else (branch,)))
+        if branch is None:
+            _git(checkout, "checkout", "-q", "-f", "--detach", head)
+        else:
+            _git(checkout, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+            _git(checkout, "reset", "--hard", "-q", head)
         _git(checkout, "clean", "-fdxq", "-e", ".lake")
         dirty = _git(checkout, "status", "--porcelain")
         restored = head_state(checkout)
     except (OSError, subprocess.CalledProcessError, Unavailable) as error:
         raise Unavailable(f"could not restore the prepared checkout after a parked-commit recheck ({error})") from error
-    if restored != state or dirty or rebase_apply.exists():
+    if restored != state or dirty:
         raise Unavailable("could not restore the prepared checkout after a parked-commit recheck")
 
 
 def start_branch(checkout: Path, parked: Parked) -> str:
-    """Create the resumption's branch at the applied commit (never resetting an existing one)."""
     last_error = None
     saved_launches = parked.record.get("launches", 0)
     try:
+        head = _git(checkout, "rev-parse", "HEAD")
         for _ in range(8):
             name = resume_branch(checkout, parked)
             try:
-                _git(checkout, "checkout", "-q", "-b", name)
+                _git(checkout, "update-ref", f"refs/heads/{name}", head)
+                _git(checkout, "symbolic-ref", "HEAD", f"refs/heads/{name}")
+                _git(checkout, "reset", "--hard", "-q", head)
             except (OSError, subprocess.CalledProcessError) as error:
                 last_error = error
                 parked.record["launches"] = int(parked.record.get("launches", 0)) + 1
@@ -699,54 +737,14 @@ def start_branch(checkout: Path, parked: Parked) -> str:
     raise Unavailable(f"cannot create a resume branch ({last_error})")
 
 
-def payload_digest(diff: bytes, message: bytes, paths: list[str]) -> str:
-    """SHA-256 of the binary diff, the commit message and the sorted changed-path list."""
-    digest = hashlib.sha256()
-    digest.update(diff)
-    digest.update(b"\0")
-    digest.update(message)
-    digest.update(b"\0")
-    digest.update("\n".join(paths).encode("utf-8", "surrogateescape"))
-    return digest.hexdigest()
-
-
-def _changed_index(checkout: Path) -> list[str]:
-    raw = subprocess.run(
-        ["git", "-C", str(checkout), "diff", "--cached", "--name-only", "--no-renames", "-z"],
-        capture_output=True,
-        check=True,
-    ).stdout
-    return sorted(os.fsdecode(path) for path in raw.split(b"\0") if path)
-
-
 def patch_matches(parked: Parked) -> bool:
-    """Whether the stored diff, message and path list still match the capture digest."""
-    digest = parked.record.get("patch_sha256")
-    paths = parked.record.get("changed")
-    if not isinstance(digest, str) or not _SHA256.fullmatch(digest) or not isinstance(paths, list):
+    digest = parked.record.get("snapshot_sha256")
+    if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
         return False
-    return payload_digest(parked.patch.read_bytes(), parked.message.read_bytes(), paths) == digest
-
-
-def replayed_paths(checkout: Path, base: str) -> list[str]:
-    """Sorted paths the replayed commit changes."""
-    return _changed(checkout, base)
-
-
-def library_only_change(checkout: Path, base: str) -> bool:
-    """Whether the applied commit still changes only library files."""
-    changed = _changed(checkout, base)
-    return bool(changed) and all(path.startswith(LIBRARY_PREFIX) for path in changed)
-
-
-def object_tree(checkout: Path, rev: str) -> str | None:
-    """The tree of `rev`, or None when that object is not available locally."""
-    result = subprocess.run(
-        ["git", "-C", str(checkout), "rev-parse", f"{rev}^{{tree}}"], capture_output=True, text=True
-    )
-    if result.returncode:
-        return None
-    return result.stdout.strip() or None
+    blobs = _valid_files(parked.path, parked.record)
+    if blobs is None:
+        return False
+    return snapshot_digest(parked.record["files"], blobs, parked.message.read_bytes()) == digest
 
 
 def mark_checked(parked: Parked, *, now=None) -> None:
@@ -754,28 +752,30 @@ def mark_checked(parked: Parked, *, now=None) -> None:
     parked.save()
 
 
-def mark_launch(parked: Parked, *, now=None) -> None:
-    """Count the launch just before the agent starts, so a crash mid-round still uses up an attempt."""
-    updated = dict(parked.record)
-    updated.update(launches=int(parked.record.get("launches", 0)) + 1, launched_at=time.time() if now is None else now)
-    atomic_json(parked.path / "record.json", updated)
+def _write_record(parked: Parked, updated: dict) -> None:
+    try:
+        atomic_json(parked.path / "record.json", updated)
+    except RecursionError as error:
+        raise OSError("cannot serialize parking record") from error
     parked.record = updated
 
 
+def mark_launch(parked: Parked, *, now=None) -> None:
+    updated = dict(parked.record)
+    updated.update(launches=int(parked.record.get("launches", 0)) + 1, launched_at=time.time() if now is None else now)
+    _write_record(parked, updated)
+
+
 def refund_launch(parked: Parked) -> None:
-    """Undo a launch counted before a refusal that never started the agent."""
     launches = int(parked.record.get("launches", 0))
     if launches > 0:
         updated = dict(parked.record)
         updated["launches"] = launches - 1
         updated.pop("launched_at", None)
-        atomic_json(parked.path / "record.json", updated)
-        parked.record = updated
+        _write_record(parked, updated)
 
 
 def settle(parked: Parked, published: dict | None, *, log=lambda _m: None) -> None:
-    """After a resumption: once its branch is published, move the record to `expired/` (kept, since a
-    push can succeed while opening the PR fails); otherwise keep it for another try while any remain."""
     branch = parked.record.get("resume_branch")
     name = f"{parked.record['focus']}/{parked.record['id']}"
     if published and branch in published:

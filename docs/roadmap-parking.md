@@ -41,11 +41,13 @@ the worker keeps the commit only if all hold:
   fails, every output line is a recognised finding or progress line, and every cited file is a
   tracked library file on the base that the commit does not change.
 
-It then stores the pure binary diff (`git diff --binary --full-index`) as `change.patch`, the
-commit message as `message.txt`, the sorted changed-path list in `record.json`, a SHA-256 of
-those three, plus `body.md`, under `<state>/roadmap-parking/parked/<id>/`. Records whose digest,
-branch, head, citations or launch counter are damaged are quarantined. A missing `checked_at`
-is treated as oldest and does not quarantine the record.
+It then stores, for each changed `TauCeti/` path, the base blob id (or `absent`), the post-image
+mode, and the full post-image bytes, plus `message.txt` taken from the raw commit object,
+`body.md`, and a SHA-256 of that canonical manifest, under
+`<state>/roadmap-parking/parked/<id>/`. Capture reads blobs with `git cat-file` and `git ls-tree`.
+Records in an earlier format, or whose digest, branch, head, citations or launch counter are
+damaged, are quarantined. A missing `checked_at` is treated as oldest and does not quarantine
+the record.
 
 ## Resume
 
@@ -70,11 +72,13 @@ superseded or published, even if moving it to `expired/` failed; an existing ret
 is never overwritten. `checked_at` is written before the duplicate check and the guard. If that
 write fails, the record is skipped for this process and the next candidate is tried. A merged
 partial marker does not complete the target, matching target-list semantics. The first eligible
-superseded record ends the scan and the round authors fresh work. The worker verifies the digest,
-applies the binary diff with `git apply --index --whitespace=nowarn`, commits with the saved
-message, and requires the staged path set to equal the captured list and to stay inside
-`TauCeti/`. A clean replay is retired as already integrated only when the resulting tree equals
-the prepared tree; any other successful topology is quarantined. It reruns `sources` and takes
+superseded record ends the scan and the round authors fresh work. The worker verifies the digest
+and retires the record as published when a publication ref or remote branch for it already
+exists. It resumes only when every captured path on current main still has the captured base
+blob, or is still absent. Any other change, including a deletion or an edit of a touched file,
+retires the record as superseded. The commit is then built with a temporary index, `hash-object`,
+`write-tree` and `commit-tree`, and the resulting tree must differ from main exactly in the
+captured paths with the captured bytes. It reruns `sources` and takes
 the authoring claim. Holds for the designated area and focus are read before the resume branch is
 checked out. A claim-namespace lookup failure keeps the record and continues to ordinary
 authoring. If a resume is abandoned after the claim is taken, that claim is released before
@@ -87,9 +91,8 @@ an `AdmissionUnavailable` or `AgentLaunchUnavailable` raised before the agent pr
 refunds the attempt and restores the prepared checkout. A returned refusal, a guardian exit, or a
 failure after the process starts stays charged; the two-launch cap and seven-day expiry bound
 that cost. Damaged records are quarantined, not resumed. Older records whose stored area is a
-wildcard are left for manual recovery. A patch digest is mandatory. If the saved head is not
-available locally, the same-base tree comparison is skipped and the patch is replayed with the
-digest and library-only checks. Citation plausibility beyond a non-blank library path, and a
+wildcard are left for manual recovery. A snapshot digest is mandatory. Citation plausibility
+beyond a non-blank library path, and a
 fault-injected exception that misreports a started process as a pre-start failure, remain
 documented limitations.
 
@@ -99,5 +102,6 @@ A record gets two agent launches and lives seven days. Only a typed pre-start re
 before the agent process starts is refunded. A returned refusal costs an attempt. Records that expire, run out of launches, no longer apply, are already on
 main, are superseded by an open or merged pull request, or have been published move to
 `<state>/roadmap-parking/expired/<id>/` with a `retired_because` field; damaged records move to
-`<state>/roadmap-parking/quarantine/<id>/`. Nothing is deleted. To recover one by hand, apply
-`change.patch` on `main`, commit with `message.txt`, and use its `body.md`.
+`<state>/roadmap-parking/quarantine/<id>/`. Nothing is deleted. To recover one by hand, write
+each stored post-image onto `main` only where the base blob still matches, commit with
+`message.txt`, and use its `body.md`.

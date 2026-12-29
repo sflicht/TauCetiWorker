@@ -5425,7 +5425,7 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
             opened = next((d.get("number") for d in rows if parked.key in marker_keys(d.get("body"))[0]), None)
             opened = opened or open_pr(item, source)
             landed, absence_proven = (None, True) if opened else parked_landing(item, source)
-        except (GitHubError, ForgeError, NoProgress, SourceUnavailable, OSError) as error:
+        except (GitHubError, ForgeError, NoProgress, SourceUnavailable, OSError, RecursionError, ValueError) as error:
             log(f"roadmap parking: cannot check {name} for duplicates ({type(error).__name__}); retrying later")
             return None
         if opened or landed:
@@ -5438,11 +5438,19 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
         try:
             matches = roadmap_parking.patch_matches(parked)
         except OSError as error:
-            log(f"roadmap parking: cannot read {name}'s patch ({error}); retrying later")
+            log(f"roadmap parking: cannot read {name}'s snapshot ({error}); retrying later")
             return None
         if not matches:
             kept = roadmap_parking.quarantine(parked.path, log=log)
-            log(f"roadmap parking: {name} patch no longer matches its capture digest; kept at {kept}")
+            log(f"roadmap parking: {name} snapshot no longer matches its capture digest; kept at {kept}")
+            return None
+        published = roadmap_parking.publication_seen(checkout, parked)
+        if published is None:
+            log(f"roadmap parking: cannot read publication refs for {name}; retrying later")
+            return None
+        if published:
+            kept = retire_or_keep(parked, "published")
+            log(f"roadmap parking: {name} already has a publication ref or remote branch; kept at {kept}")
             return None
         try:
             prepared = roadmap_parking.head_state(checkout)
@@ -5453,37 +5461,15 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
         claimed = False
         try:
             applied = roadmap_parking.apply(checkout, parked)
-            if applied == "conflict":
-                log(f"roadmap parking: {name} no longer applies to main; kept at {retire_or_keep(parked, 'conflict')}")
-                return None
-            if applied == "integrated":
-                log(f"roadmap parking: {name} is already on main; kept at {retire_or_keep(parked, 'integrated')}")
+            if applied == "superseded":
+                log(
+                    f"roadmap parking: {name} no longer matches its captured base; kept at {retire_or_keep(parked, 'superseded')}"
+                )
                 return None
             if applied != "applied":
                 kept = roadmap_parking.quarantine(parked.path, log=log)
-                log(f"roadmap parking: {name} replayed with an unexpected topology; kept at {kept}")
+                log(f"roadmap parking: {name} replayed with an unexpected tree; kept at {kept}")
                 return None
-            try:
-                replayed = roadmap_parking.replayed_paths(checkout, base)
-            except (OSError, subprocess.CalledProcessError) as error:
-                log(f"roadmap parking: cannot read {name}'s replayed paths ({error}); retrying later")
-                return None
-            expected = list(parked.record.get("changed") or [])
-            if (
-                replayed != expected
-                or not replayed
-                or any(not path.startswith(roadmap_parking.LIBRARY_PREFIX) for path in replayed)
-            ):
-                kept = roadmap_parking.quarantine(parked.path, log=log)
-                log(f"roadmap parking: {name} replayed a different path set than capture; kept at {kept}")
-                return None
-            if base == parked.record.get("base"):
-                original_tree = roadmap_parking.object_tree(checkout, parked.record["head"])
-                applied_tree = roadmap_parking.object_tree(checkout, "HEAD")
-                if original_tree is not None and applied_tree is not None and applied_tree != original_tree:
-                    kept = roadmap_parking.quarantine(parked.path, log=log)
-                    log(f"roadmap parking: {name} replayed a different tree than the captured commit; kept at {kept}")
-                    return None
             rc, _output = roadmap_parking.sources_check(checkout, base)
             if rc != 0:
                 log(f"roadmap parking: {name} is still blocked by the sources guard (exit {rc}); rechecking later")
@@ -5493,7 +5479,7 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
                 held = claims.begin_target_work(focus, ident) if claims is not None else 2
             except GitHubUnavailable:
                 raise
-            except (Die, GitHubError, ForgeError, NoProgress, SourceUnavailable, OSError) as error:
+            except (Die, GitHubError, ForgeError, NoProgress, SourceUnavailable, OSError, RecursionError) as error:
                 log(
                     f"roadmap parking: {name} passes its guard but its claim is unavailable "
                     f"({type(error).__name__}); retrying later"
@@ -5513,7 +5499,7 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
             parked.prepared = prepared
             branch = roadmap_parking.start_branch(checkout, parked)
             launched = True
-        except roadmap_parking.Unavailable as error:
+        except (roadmap_parking.Unavailable, OSError, subprocess.CalledProcessError) as error:
             log(f"roadmap parking: {name}: {error}; retrying later")
             return None
         finally:
@@ -5766,7 +5752,7 @@ other contributors' claims, or the hard rules of the repo.
             unrestricted = allowed_areas is None
         try:
             parked = resume_parked_roadmap(w, effective_skip, only, unrestricted, base, allowed_areas)
-        except OSError as error:
+        except (OSError, RecursionError, subprocess.CalledProcessError) as error:
             log(f"roadmap parking: resume skipped ({type(error).__name__}: {error})")
             parked = None
     handoff = None
