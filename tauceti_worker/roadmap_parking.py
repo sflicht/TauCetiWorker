@@ -60,7 +60,7 @@ WILDCARDS = frozenset({"", "any", "auto"})
 _AREA = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _RECORD_DIR = re.compile(r"^\d+-[0-9a-f]{8}$")
 _RECORD_STRINGS = ("repository", "worker", "branch", "base", "head")
-_OBJECT_ID = re.compile(r"^[0-9a-f]{40}$")
+_OBJECT_ID = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _MAX_TIMESTAMP = 1e12
 # The source guards cite `<path>:<line>: ...` (check_source_options, check-imports) or raise
@@ -371,14 +371,10 @@ def _valid_record(path: Path, record: object) -> bool:
     if not (path / "change.patch").is_file() or not (path / "body.md").is_file():
         return False
     digest = record.get("patch_sha256")
-    if digest is not None:
-        if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
-            return False
-        try:
-            if hashlib.sha256((path / "change.patch").read_bytes()).hexdigest() != digest:
-                return False
-        except OSError:
-            return False
+    if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+        return False
+    if hashlib.sha256((path / "change.patch").read_bytes()).hexdigest() != digest:
+        return False
     try:
         body = (path / "body.md").read_text()
     except (OSError, UnicodeDecodeError):
@@ -408,7 +404,7 @@ def quarantine(path: Path, *, log=lambda _m: None) -> Path | None:
 def _load(path: Path) -> Parked | None:
     try:
         record = json.loads((path / "record.json").read_text())
-    except (OSError, ValueError):
+    except ValueError:
         return None
     if not _valid_record(path, record):
         return None
@@ -445,25 +441,15 @@ def valid_resume_branch(branch: object, worker: object) -> bool:
         return False
     if not branch.startswith("roadmap/") or not branch.endswith(f"-{worker}") or any(c in branch for c in " \0\n\t"):
         return False
+    try:
+        branch.encode("utf-8")
+        worker.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
     return subprocess.run(["git", "check-ref-format", "--branch", branch], capture_output=True).returncode == 0
 
 
-def resume_cursor(state: Path) -> str:
-    try:
-        return (root(state) / "resume-cursor").read_bytes().decode("utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        return ""
-
-
-def set_resume_cursor(state: Path, name: str) -> None:
-    try:
-        root(state).mkdir(parents=True, exist_ok=True)
-        (root(state) / "resume-cursor").write_text(name)
-    except OSError:
-        return
-
-
-def candidates(state: Path, *, now=None, log=lambda _m: None, after: str = "") -> list[Parked]:
+def candidates(state: Path, *, now=None, log=lambda _m: None) -> list[Parked]:
     """Parked records due for a gate recheck, oldest first. Expired or exhausted ones are retired."""
     now = time.time() if now is None else now
     found = []
@@ -476,7 +462,11 @@ def candidates(state: Path, *, now=None, log=lambda _m: None, after: str = "") -
     for path in entries:
         if path.name.startswith(".") or not path.is_dir() or not _RECORD_DIR.fullmatch(path.name):
             continue
-        parked = _load(path)
+        try:
+            parked = _load(path)
+        except OSError as error:
+            log(f"roadmap parking: cannot read {path.name} ({error}); retrying later")
+            continue
         if parked is None:
             quarantine(path, log=log)
             continue
@@ -500,10 +490,7 @@ def candidates(state: Path, *, now=None, log=lambda _m: None, after: str = "") -
         if now - checked < RECHECK_S:
             continue
         found.append(parked)
-    if after:
-        found = [parked for parked in found if parked.path.name > after] + [
-            parked for parked in found if parked.path.name <= after
-        ]
+    found.sort(key=lambda parked: (float(parked.record.get("checked_at") or 0), parked.path.name))
     return found
 
 
@@ -624,31 +611,48 @@ def restore(checkout: Path, state: tuple[str | None, str]) -> None:
 
 def start_branch(checkout: Path, parked: Parked) -> str:
     """Create the resumption's branch at the applied commit (never resetting an existing one)."""
-    name = resume_branch(checkout, parked)
-    _git(checkout, "checkout", "-q", "-b", name)
-    parked.record["resume_branch"] = name
-    parked.save()
-    return name
+    last_error = None
+    saved_launches = parked.record.get("launches", 0)
+    try:
+        for _ in range(8):
+            name = resume_branch(checkout, parked)
+            try:
+                _git(checkout, "checkout", "-q", "-b", name)
+            except (OSError, subprocess.CalledProcessError) as error:
+                last_error = error
+                parked.record["launches"] = int(parked.record.get("launches", 0)) + 1
+                continue
+            parked.record["launches"] = saved_launches
+            parked.record["resume_branch"] = name
+            parked.save()
+            return name
+    finally:
+        parked.record["launches"] = saved_launches
+    raise Unavailable(f"cannot create a resume branch ({last_error})")
 
 
 def patch_matches(parked: Parked) -> bool:
-    """Whether the stored patch still matches the digest recorded at capture, when one exists."""
+    """Whether the stored patch still matches the mandatory capture digest."""
     digest = parked.record.get("patch_sha256")
-    if digest is None:
-        return True
-    try:
-        return hashlib.sha256(parked.patch.read_bytes()).hexdigest() == digest
-    except OSError:
+    if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
         return False
+    return hashlib.sha256(parked.patch.read_bytes()).hexdigest() == digest
 
 
 def library_only_change(checkout: Path, base: str) -> bool:
     """Whether the applied commit still changes only library files."""
-    try:
-        changed = _changed(checkout, base)
-    except (OSError, subprocess.CalledProcessError):
-        return False
+    changed = _changed(checkout, base)
     return bool(changed) and all(path.startswith(LIBRARY_PREFIX) for path in changed)
+
+
+def object_tree(checkout: Path, rev: str) -> str | None:
+    """The tree of `rev`, or None when that object is not available locally."""
+    result = subprocess.run(
+        ["git", "-C", str(checkout), "rev-parse", f"{rev}^{{tree}}"], capture_output=True, text=True
+    )
+    if result.returncode:
+        return None
+    return result.stdout.strip() or None
 
 
 def mark_checked(parked: Parked, *, now=None) -> None:
@@ -658,19 +662,21 @@ def mark_checked(parked: Parked, *, now=None) -> None:
 
 def mark_launch(parked: Parked, *, now=None) -> None:
     """Count the launch just before the agent starts, so a crash mid-round still uses up an attempt."""
-    parked.record.update(
-        launches=int(parked.record.get("launches", 0)) + 1, launched_at=time.time() if now is None else now
-    )
-    parked.save()
+    updated = dict(parked.record)
+    updated.update(launches=int(parked.record.get("launches", 0)) + 1, launched_at=time.time() if now is None else now)
+    atomic_json(parked.path / "record.json", updated)
+    parked.record = updated
 
 
 def refund_launch(parked: Parked) -> None:
     """Undo a launch counted before a refusal that never started the agent."""
     launches = int(parked.record.get("launches", 0))
     if launches > 0:
-        parked.record["launches"] = launches - 1
-        parked.record.pop("launched_at", None)
-        parked.save()
+        updated = dict(parked.record)
+        updated["launches"] = launches - 1
+        updated.pop("launched_at", None)
+        atomic_json(parked.path / "record.json", updated)
+        parked.record = updated
 
 
 def settle(parked: Parked, published: dict | None, *, log=lambda _m: None) -> None:

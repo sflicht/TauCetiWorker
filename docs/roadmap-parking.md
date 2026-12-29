@@ -61,8 +61,9 @@ still overrides the skip of that pinned area.
 
 Without launching an agent it checks that no open or merged pull request carries the marker. One
 merged listing is used for both the marker check and coverage. A truncated listing that cannot
-prove absence defers the record, records the recheck time, and rotates which due record is tried
-first next round. The same rotation happens on every other path that consumes the round's check.
+prove absence defers the record and records the recheck time. Among records eligible for this
+round's scope, the worker picks the one with the oldest `checked_at` (a missing time counts as
+oldest; ties break by directory name). Every path that consumes the check updates `checked_at`.
 A merged partial marker does not complete the target, matching target-list semantics. The first
 eligible superseded record ends the scan and the round authors fresh work. The worker verifies
 the patch digest, applies the patch detached on the prepared base with whitespace repair disabled,
@@ -79,7 +80,11 @@ an `AdmissionUnavailable` or `AgentLaunchUnavailable` raised before the agent pr
 refunds the attempt and restores the prepared checkout. A returned refusal, a guardian exit, or a
 failure after the process starts stays charged; the two-launch cap and seven-day expiry bound
 that cost. Damaged records are quarantined, not resumed. Older records whose stored area is a
-wildcard are left for manual recovery.
+wildcard are left for manual recovery. A patch digest is mandatory. If the saved head is not
+available locally, the same-base tree comparison is skipped and the patch is replayed with the
+digest and library-only checks. Citation plausibility beyond a non-blank library path, and a
+fault-injected exception that misreports a started process as a pre-start failure, remain
+documented limitations.
 
 ## Limits and recovery
 

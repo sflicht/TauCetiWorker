@@ -1292,14 +1292,117 @@ class Round(Fixture):
         self.assertNotIn("You are resuming a pull request", prompts[0])
         self.assertTrue((rp.root(self.state) / "quarantine" / parked.path.name).is_dir())
 
-    def test_undecodable_cursor_does_not_stop_resume(self):
-        self.parked_for_resume("CFSGStatement")
-        (rp.root(self.state) / "resume-cursor").write_bytes(b"\xff")
+    def test_missing_digest_is_quarantined(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        parked.record.pop("patch_sha256")
+        parked.save()
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        self.assertEqual(self.round(), 0)
+        self.assertNotIn("You are resuming a pull request", prompts[0])
+        self.assertTrue((rp.root(self.state) / "quarantine" / parked.path.name).is_dir())
+
+    def test_missing_saved_head_still_replays_the_patch(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        parked.record["base"] = git(self.co, "rev-parse", "HEAD")
+        parked.record["head"] = "a" * 40
+        parked.save()
         prompts = []
         self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
         with patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))):
             self.assertEqual(self.round(), 0)
+        self.assertEqual(len(prompts), 1)
         self.assertIn("You are resuming a pull request", prompts[0])
+
+    def test_oldest_checked_record_is_chosen_first(self):
+        first = self.parked_for_resume("CFSGStatement")
+        git(self.co, "checkout", "-q", "-f", "main")
+        self.author(branch=f"roadmap/second-{WID}")
+        self.request(body=BODY.replace("big-cell-multiplication", "second-target"))
+        second, why = self.capture()
+        self.assertIsNotNone(second, why)
+        git(self.co, "checkout", "-q", "-f", "main")
+        first.record["checked_at"] = 50
+        first.save()
+        second.record["checked_at"] = 10
+        second.save()
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        with patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))):
+            self.assertEqual(self.round(), 0)
+        self.assertIn("second-target", prompts[0])
+
+    def test_sha256_object_ids_are_accepted(self):
+        parked = self.park()
+        parked.record["head"] = "b" * 64
+        parked.record["base"] = "c" * 64
+        parked.save()
+        self.assertIsNotNone(rp._load(parked.path))
+
+    def test_surrogate_branch_is_quarantined_without_stopping_the_round(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        parked.record["branch"] = "roadmap/x\ud800-worker1"
+        parked.save()
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        self.assertEqual(self.round(), 0)
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn("You are resuming a pull request", prompts[0])
+        self.assertTrue((rp.root(self.state) / "quarantine" / parked.path.name).is_dir())
+
+    def test_unreadable_patch_defers_without_quarantine(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        parked.patch.chmod(0)
+        self.addCleanup(lambda: parked.patch.chmod(0o644) if parked.patch.exists() else None)
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        self.assertEqual(self.round(), 0)
+        self.assertNotIn("You are resuming a pull request", prompts[0])
+        self.assertTrue(parked.path.exists())
+        self.assertFalse((rp.root(self.state) / "quarantine").exists())
+
+    def test_failed_charge_write_does_not_retire_the_record(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        parked.record["launches"] = 1
+        parked.save()
+        with (
+            patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))),
+            patch.object(rp, "mark_launch", side_effect=OSError("disk full")),
+        ):
+            with self.assertRaises(OSError):
+                self.round()
+        self.assertTrue(parked.path.exists())
+        self.assertEqual(parked.path.parent.name, "parked")
+        self.assertEqual(json.loads((parked.path / "record.json").read_text())["launches"], 1)
+
+    def test_resume_prompt_read_failure_restores_main(self):
+        self.parked_for_resume("CFSGStatement")
+        before = git(self.co, "rev-parse", "HEAD")
+        real_fill = work.fill_prompt
+
+        def fill(path, **kwargs):
+            if str(path).endswith("roadmap-resume.md"):
+                raise OSError("prompt unreadable")
+            return real_fill(path, **kwargs)
+
+        with (
+            patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))),
+            patch.object(work, "fill_prompt", side_effect=fill),
+        ):
+            with self.assertRaises(OSError):
+                self.round()
+        self.assertEqual(git(self.co, "symbolic-ref", "--short", "HEAD"), "main")
+        self.assertEqual(git(self.co, "rev-parse", "HEAD"), before)
+
+    def test_resume_branch_prefix_collision_does_not_abort_authoring(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        git(self.co, "branch", f"roadmap/big-cell-r2-{WID}/existing")
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        with patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))):
+            self.assertEqual(self.round(), 0)
+        self.assertEqual(len(prompts), 1)
+        self.assertTrue(parked.path.exists() or (rp.root(self.state) / "expired").exists())
 
     def test_invalid_stored_branch_is_quarantined_and_fresh_work_runs(self):
         parked = self.parked_for_resume("CFSGStatement")
