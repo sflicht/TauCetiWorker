@@ -375,7 +375,9 @@ def read(repo: str, operation: str, *, _allow_observed=False, _with_metadata=Fal
     began = time.monotonic()
     _last_failure.set(None)
     _planning_survey.set(None)
-    if transport.direct_reads():
+    # Fresh and forced reads must see GitHub, not a mirror that can miss an in-place edit.
+    # Survey discovery stays on the mirror: it does not enter a fresh read context.
+    if transport.direct_reads() or transport.read_policy()[0]:
         return False, None
     if not mirrored(repo):
         return False, None

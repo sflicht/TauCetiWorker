@@ -318,12 +318,12 @@ with (
     ) as fetch:
         assert state.read("org/repo", "issue_comments", number=7)[0]
         assert fetch.call_args.args[0].get_header("If-none-match") == '"1"'
-    # A force context still contacts the server and accepts its newest, arbitrarily aged result.
+    # A fresh context reads GitHub directly and does not consult the mirror.
     with (
         transport.read_context(fresh=True),
         patch.object(state.urllib.request, "urlopen", return_value=Response(payload)) as fetch,
     ):
-        assert state.read("org/repo", "issue_comments", number=7)[0] and fetch.call_count == 1
+        assert state.read("org/repo", "issue_comments", number=7) == (False, None) and fetch.call_count == 0
     with patch.object(
         state.urllib.request, "urlopen", return_value=Response({**payload, "status": "unavailable", "complete": False})
     ):

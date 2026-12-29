@@ -473,12 +473,18 @@ class ReviewState:
 
     def gh_meta(self, pr: int, *, force: bool = False) -> Meta:
         budget = self._budget
-        if budget is None:
-            return self._gh_meta(pr, force=force)
-        key = self._observed.get(pr, "")
         if force:
-            budget.meta.pop(pr, None)
-            return self._gh_meta(pr, force=True)
+            # Dispatch revalidation must not trust the github-state mirror. A failed
+            # direct read stays failed: the caller declines rather than using the mirror.
+            from .github_transport import read_context
+
+            with read_context(fresh=True, direct=True, retry=False):
+                if budget is not None:
+                    budget.meta.pop(pr, None)
+                return self._gh_meta(pr, force=True)
+        if budget is None:
+            return self._gh_meta(pr, force=False)
+        key = self._observed.get(pr, "")
         # One answer per PR per budgeted pass: the clean-head and blocking predicates each re-ask.
         memo = budget.meta.get(pr)
         if memo is not None and memo[0] == key:

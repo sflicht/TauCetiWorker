@@ -310,5 +310,103 @@ check(
     True,
 )
 
+# #69106: the mirror can keep a pre-edit scoreboard after GitHub has the edited board.
+# Survey may still offer that stale candidate. Forced dispatch must read the live board
+# and decline, without launching the review engine.
+import json
+import tempfile
+
+from tauceti_worker.github_transport import direct_reads
+from tauceti_worker.review_state import ReviewState
+
+LIVE_HEAD = "64dfeb0b4e57699394866f8c374691156313cf12"
+STALE_HEAD = "f76dbb6fa01d32f342e31ffd1a9a67826b2e6fed"
+
+
+def scoreboard_comment(head, through):
+    meta = {
+        "head_sha": head,
+        "mode": "commit",
+        "replies_through": through,
+        "states": {"placement": "blocking_request"},
+        "runs": [],
+    }
+    return {
+        "id": 8095780847,
+        "updated_at": "2026-12-28T11:20:19Z",
+        "created_at": "2026-12-28T11:20:19Z",
+        "user": {"login": "sqrt-of-2"},
+        "body": "<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 " + json.dumps(meta) + "-->",
+    }
+
+
+stale_board = scoreboard_comment(STALE_HEAD, 5062631844)
+live_board = scoreboard_comment(LIVE_HEAD, 5064876655)
+reads = []
+
+
+def issue_comments(_pr):
+    source = "direct" if direct_reads() else "mirror"
+    reads.append(source)
+    if source == "direct" and direct_failure:
+        return None
+    return [live_board if source == "direct" else stale_board]
+
+
+direct_failure = False
+replay_dir = tempfile.TemporaryDirectory()
+replay_root = Path(replay_dir.name)
+replay_cfg = SimpleNamespace(
+    wid="test", sbcache=replay_root / "sb", store_dir=replay_root / "review", state=replay_root
+)
+replay_gh = SimpleNamespace(
+    repo="org/repo",
+    issue_comments=issue_comments,
+    review_comments=lambda *_: [],
+    rebase_requested=lambda *_: False,
+    fresh_claim_age=lambda *_: None,
+    pr_view=lambda *_a, **_k: {"headRefOid": LIVE_HEAD, "isDraft": False, "state": "OPEN", "labels": []},
+)
+replay_rs = ReviewState(replay_cfg, replay_gh)
+survey_meta = replay_rs.gh_meta(69106)
+check("survey scoreboard read stays on the mirror", survey_meta.data.get("head_sha"), STALE_HEAD)
+check("that survey read did not go direct", reads, ["mirror"])
+
+replay_worker = SimpleNamespace(
+    rs=replay_rs,
+    gh=replay_gh,
+    counters=SimpleNamespace(read=lambda key: 0, write=lambda *_: None),
+    cfg=replay_cfg,
+)
+replay_survey = tc.Survey(worker_id="test")
+replay_survey.open_prs = [
+    tc.PRInfo(
+        number=69106,
+        head_oid=LIVE_HEAD,
+        head_ref="b",
+        head_owner="o",
+        head_repo="r",
+        is_draft=False,
+        mergeable="MERGEABLE",
+        author="anhhuyalex",
+        build_success=True,
+        build_failed=False,
+    )
+]
+reads.clear()
+taken = wu._still_actionable("review", replay_worker, replay_survey, tc.Candidate(69106, LIVE_HEAD, ""))
+check("dispatch with a stale mirror and a live edited board declines", taken, False)
+check("dispatch read the scoreboard directly", "direct" in reads, True)
+check("dispatch did not fall back to the stale mirror", "mirror" in reads, False)
+
+direct_failure = True
+reads.clear()
+failed = replay_rs.gh_meta(69106, force=True)
+check("a failed direct scoreboard read is not fresh mirror data", failed.provenance in ("stale", "fetch_failed"), True)
+check("the failed direct read did not consult the mirror", reads, ["direct"])
+declined = wu._still_actionable("review", replay_worker, replay_survey, tc.Candidate(69106, LIVE_HEAD, ""))
+check("dispatch declines when the direct scoreboard read fails", declined, False)
+replay_dir.cleanup()
+
 print(f"\n{'PASS' if not fails else 'FAIL'}: {fails} mismatch(es)")
 sys.exit(1 if fails else 0)

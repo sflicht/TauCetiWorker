@@ -1678,7 +1678,7 @@ class GitHub:
     def issue_comments(self, pr: int) -> list[dict] | None:
         """Complete shared history in REST shape, with direct fallback when unavailable.
 
-        Fresh reads bypass the host cache; only a direct read context bypasses the mirror.
+        Fresh and forced reads bypass the mirror and read GitHub. Survey discovery stays on the mirror.
         """
         from .github_state import read
 
