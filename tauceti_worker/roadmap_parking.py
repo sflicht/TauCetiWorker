@@ -40,7 +40,15 @@ _MAX_DEPTH = 32
 _CITED = re.compile(r"^(?:local-checks: )?(?P<path>[^\s:][^:\n]*\.lean)(?::\d+)?: ")
 _PROGRESS = ("scope: ", "check-imports: all local imports exist")
 _FILE_MODES = frozenset({"100644", "100755", "120000"})
-_GIT = ("git", "-c", "core.attributesFile=/dev/null", "-c", "core.quotepath=false")
+_GIT = (
+    "git",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
+    "core.quotepath=false",
+)
 
 
 def root(state: Path) -> Path:
@@ -141,8 +149,15 @@ class Parked:
             raise OSError("cannot serialize parking record") from error
 
 
+def _env(env=None) -> dict:
+    merged = {**os.environ, "GIT_ATTR_NOSYSTEM": "1", **(env or {})}
+    return merged
+
+
 def _run(checkout: Path, *args, env=None, data=None) -> subprocess.CompletedProcess:
-    return subprocess.run([*_GIT, "-C", str(checkout), *args], capture_output=True, check=False, env=env, input=data)
+    return subprocess.run(
+        [*_GIT, "-C", str(checkout), *args], capture_output=True, check=False, env=_env(env), input=data
+    )
 
 
 def _git(checkout: Path, *args, check=True, env=None) -> str:
@@ -173,7 +188,7 @@ def sources_check(checkout: Path, base: str, *, runner=subprocess.run) -> tuple[
         "--base",
         base,
     ]
-    env = {**os.environ, "TAUCETI_PROJECT_ROOT": str(checkout)}
+    env = {**os.environ, "TAUCETI_PROJECT_ROOT": str(checkout), "GIT_ATTR_NOSYSTEM": "1"}
     try:
         result = runner(
             argv, cwd=checkout, env=env, capture_output=True, text=True, timeout=SOURCES_TIMEOUT_S, check=False
@@ -230,6 +245,8 @@ def snapshot_digest(entries: list[dict], blobs: list[bytes | None], message: byt
         digest.update(entry["path"].encode("utf-8", "surrogateescape"))
         digest.update(b"\0")
         digest.update(str(entry["base"]).encode())
+        digest.update(b"\0")
+        digest.update(str(entry.get("base_mode", "absent")).encode())
         digest.update(b"\0")
         digest.update(str(entry["mode"]).encode())
         digest.update(b"\0")
@@ -315,6 +332,7 @@ def capture(
                 {
                     "path": path,
                     "base": "absent" if old is None else old[2],
+                    "base_mode": "absent" if old is None else old[0],
                     "mode": "absent" if new is None else new[0],
                     "post": "absent" if new is None else "blob",
                 }
@@ -374,9 +392,13 @@ def _valid_files(path: Path, record: dict) -> list[bytes | None] | None:
         if not isinstance(entry, dict):
             return None
         name, base, mode, post = entry.get("path"), entry.get("base"), entry.get("mode"), entry.get("post")
+        base_mode = entry.get("base_mode")
         if not _encodable(name) or not name.startswith(LIBRARY_PREFIX):
             return None
-        if base != "absent" and not (isinstance(base, str) and _OBJECT_ID.fullmatch(base)):
+        if base == "absent":
+            if base_mode != "absent":
+                return None
+        elif not (isinstance(base, str) and _OBJECT_ID.fullmatch(base) and base_mode in _FILE_MODES):
             return None
         blob_path = path / "files" / f"{index:04d}"
         if post == "absent" and mode == "absent":
@@ -623,7 +645,8 @@ def head_state(checkout: Path) -> tuple[str | None, str]:
     return branch, head
 
 
-def _blob_oid(checkout: Path, rev: str, path: str) -> str | None:
+def _entry(checkout: Path, rev: str, path: str) -> tuple[str, str] | None:
+    """(mode, blob oid) for `path` at `rev`, or None when the path is absent."""
     result = _run(checkout, "ls-tree", "-z", rev, "--", path)
     if result.returncode:
         raise Unavailable("cannot read the prepared tree")
@@ -632,9 +655,11 @@ def _blob_oid(checkout: Path, rev: str, path: str) -> str | None:
         return None
     meta, _name = raw.split(b"\t", 1)
     mode, kind, oid = meta.decode("ascii").split()
-    if kind != "blob":
-        return oid
-    return oid
+    return mode, oid
+
+
+def _post_oid(checkout: Path, blob: bytes) -> str:
+    return _git_bytes(checkout, "hash-object", "--stdin", data=blob).decode().strip()
 
 
 def apply(checkout: Path, parked: Parked) -> str:
@@ -643,13 +668,14 @@ def apply(checkout: Path, parked: Parked) -> str:
         raise Unavailable("git has no committer identity in this checkout")
     try:
         before = _git(checkout, "rev-parse", "HEAD")
-        blobs = []
-        for index, entry in enumerate(parked.record["files"]):
-            current = _blob_oid(checkout, before, entry["path"])
-            expected = None if entry["base"] == "absent" else entry["base"]
-            if current != expected:
-                return "superseded"
-            blobs.append(None if entry["post"] == "absent" else parked.blob(index).read_bytes())
+        blobs = [
+            None if entry["post"] == "absent" else parked.blob(index).read_bytes()
+            for index, entry in enumerate(parked.record["files"])
+        ]
+        if _matches(checkout, before, parked, blobs, authored=True):
+            return "integrated"
+        if not _matches(checkout, before, parked, blobs, authored=False):
+            return "superseded"
         with tempfile.TemporaryDirectory(prefix="park-index-") as tmp:
             env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
             _git(checkout, "read-tree", before, env=env)
@@ -668,7 +694,10 @@ def apply(checkout: Path, parked: Parked) -> str:
                 )
             tree = _git(checkout, "write-tree", env=env)
         commit = _git(checkout, "commit-tree", tree, "-p", before, "-F", str(parked.message))
-        _git(checkout, "checkout", "-q", "--detach", commit)
+        parked.replayed = commit
+        _checkout_raw(checkout, commit)
+        if not resume_ready(checkout, commit, before):
+            raise Unavailable("the rebuilt checkout is not the verified commit")
         if not _replay_matches(checkout, before, parked, blobs):
             return "unexpected"
         return "applied"
@@ -676,6 +705,67 @@ def apply(checkout: Path, parked: Parked) -> str:
         raise
     except (OSError, subprocess.CalledProcessError, KeyError, TypeError) as error:
         raise Unavailable(f"cannot rebuild the parked files ({error})") from error
+
+
+def _matches(checkout: Path, rev: str, parked: Parked, blobs: list[bytes | None], *, authored: bool) -> bool:
+    for entry, blob in zip(parked.record["files"], blobs, strict=True):
+        current = _entry(checkout, rev, entry["path"])
+        if authored:
+            expected = None if blob is None else (entry["mode"], _post_oid(checkout, blob))
+        else:
+            expected = None if entry["base"] == "absent" else (entry["base_mode"], entry["base"])
+        if current != expected:
+            return False
+    return True
+
+
+def _checkout_raw(checkout: Path, commit: str, branch: str | None = None) -> None:
+    """Point HEAD at `commit` and write index blobs directly, without hooks or filters."""
+    if branch is None:
+        _git(checkout, "checkout", "-q", "-f", "--detach", commit)
+    else:
+        _git(checkout, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+    _git(checkout, "read-tree", commit)
+    paths = _tree(checkout, commit)
+    for path, (mode, kind, oid) in paths.items():
+        if kind != "blob":
+            continue
+        target = checkout / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        data = _git_bytes(checkout, "cat-file", "blob", oid)
+        if mode == "120000":
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            target.symlink_to(os.fsdecode(data))
+        else:
+            target.write_bytes(data)
+            target.chmod(0o755 if mode == "100755" else 0o644)
+    _git(checkout, "checkout-index", "-a", "-f")
+    # checkout-index can still smudge; rewrite raw bytes afterwards so the worktree matches the blobs.
+    for path, (mode, kind, oid) in paths.items():
+        if kind != "blob":
+            continue
+        target = checkout / path
+        data = _git_bytes(checkout, "cat-file", "blob", oid)
+        if mode == "120000":
+            if not target.is_symlink() or os.fsencode(os.readlink(target)) != data:
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                target.symlink_to(os.fsdecode(data))
+        elif not target.is_file() or target.read_bytes() != data:
+            target.write_bytes(data)
+            target.chmod(0o755 if mode == "100755" else 0o644)
+
+
+def resume_ready(checkout: Path, commit: str, base: str) -> bool:
+    """HEAD is `commit`, exactly one commit on `base`, and the index and worktree are clean."""
+    try:
+        head = _git(checkout, "rev-parse", "HEAD")
+        parents = _git(checkout, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
+        dirty = _git(checkout, "status", "--porcelain", "--untracked-files=all")
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise Unavailable(f"cannot verify the resumed checkout ({error})") from error
+    return head == commit and parents == [base] and not dirty
 
 
 def _replay_matches(checkout: Path, base: str, parked: Parked, blobs: list[bytes | None]) -> bool:
@@ -700,10 +790,10 @@ def restore(checkout: Path, state: tuple[str | None, str]) -> None:
     branch, head = state
     try:
         if branch is None:
-            _git(checkout, "checkout", "-q", "-f", "--detach", head)
+            _checkout_raw(checkout, head)
         else:
-            _git(checkout, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
-            _git(checkout, "reset", "--hard", "-q", head)
+            _git(checkout, "update-ref", f"refs/heads/{branch}", head)
+            _checkout_raw(checkout, head, branch)
         _git(checkout, "clean", "-fdxq", "-e", ".lake")
         dirty = _git(checkout, "status", "--porcelain")
         restored = head_state(checkout)
@@ -717,13 +807,14 @@ def start_branch(checkout: Path, parked: Parked) -> str:
     last_error = None
     saved_launches = parked.record.get("launches", 0)
     try:
-        head = _git(checkout, "rev-parse", "HEAD")
+        head = getattr(parked, "replayed", None) or _git(checkout, "rev-parse", "HEAD")
+        if _git(checkout, "rev-parse", "HEAD") != head:
+            raise Unavailable("the resumed checkout moved before the branch was created")
         for _ in range(8):
             name = resume_branch(checkout, parked)
             try:
                 _git(checkout, "update-ref", f"refs/heads/{name}", head)
-                _git(checkout, "symbolic-ref", "HEAD", f"refs/heads/{name}")
-                _git(checkout, "reset", "--hard", "-q", head)
+                _checkout_raw(checkout, head, name)
             except (OSError, subprocess.CalledProcessError) as error:
                 last_error = error
                 parked.record["launches"] = int(parked.record.get("launches", 0)) + 1

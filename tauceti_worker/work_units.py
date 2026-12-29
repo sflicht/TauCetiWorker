@@ -5466,6 +5466,9 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
                     f"roadmap parking: {name} no longer matches its captured base; kept at {retire_or_keep(parked, 'superseded')}"
                 )
                 return None
+            if applied == "integrated":
+                log(f"roadmap parking: {name} is already on main; kept at {retire_or_keep(parked, 'integrated')}")
+                return None
             if applied != "applied":
                 kept = roadmap_parking.quarantine(parked.path, log=log)
                 log(f"roadmap parking: {name} replayed with an unexpected tree; kept at {kept}")
@@ -5498,6 +5501,8 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
             parked.holds = "\n  ".join(holds) if holds else "none"
             parked.prepared = prepared
             branch = roadmap_parking.start_branch(checkout, parked)
+            if not roadmap_parking.resume_ready(checkout, parked.replayed, base):
+                raise roadmap_parking.Unavailable("the resumed checkout is not the verified commit")
             launched = True
         except (roadmap_parking.Unavailable, OSError, subprocess.CalledProcessError) as error:
             log(f"roadmap parking: {name}: {error}; retrying later")
@@ -5831,6 +5836,43 @@ other contributors' claims, or the hard rules of the repo.
                 log(f"roadmap: claim namespace lookup failed ({type(error).__name__}); using the authoring fork")
                 namespace = fork
             claim_env["CLAIM_REPO"] = namespace
+        if parked is not None:
+            try:
+                ready = roadmap_parking.resume_ready(w.cfg.checkout, parked.replayed, base)
+            except roadmap_parking.Unavailable:
+                ready = False
+            if not ready:
+                restore_prepared_resume(w, parked)
+                release_resume_claim(w)
+                parked = None
+                prompt = fill_prompt(
+                    HERE / "prompts" / "roadmap.md",
+                    ONLY=only,
+                    SKIP=skip_str,
+                    CORE=core,
+                    CLAIMED=claimed_str,
+                    AGENT=opts.agent_name,
+                    FORK=fork_owner,
+                    WORKERID=w.cfg.wid,
+                    ROADMAP_DIR=str(refs / "roadmap" / roadmap_dir_name),
+                    ROADMAP_SHA=roadmap_sha or "(unknown: run `git rev-parse HEAD` in the roadmap checkout)",
+                    REPORT_ISSUE=report_issue_text(roadmap_report_label()),
+                    REVIEW_DIR=str(refs / "review"),
+                    RUBRICS=(
+                        str(bundle)
+                        if bundle is not None
+                        else f"{refs / 'review' / 'rubrics'} (read every .md file in it)"
+                    ),
+                    SOURCE_GUIDANCE=source_guidance,
+                    EXTRA_ROADMAP_PROMPT=extra_guidance,
+                    UMBRELLA=umbrella_text,
+                    TARGET_LIST=assignment,
+                    LOCAL_VERIFICATION=local_verification("ordinary", bubble),
+                    QUALITY_SCOPE=quality_scope(),
+                    CLAIM_LEASE=authoring_claim_lease(),
+                    BIN=wrapper_bin(),
+                    PARKING="",
+                )
         if parked is not None:
             try:
                 roadmap_parking.mark_launch(parked)

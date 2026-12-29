@@ -75,10 +75,13 @@ partial marker does not complete the target, matching target-list semantics. The
 superseded record ends the scan and the round authors fresh work. The worker verifies the digest
 and retires the record as published when a publication ref or remote branch for it already
 exists. It resumes only when every captured path on current main still has the captured base
-blob, or is still absent. Any other change, including a deletion or an edit of a touched file,
-retires the record as superseded. The commit is then built with a temporary index, `hash-object`,
-`write-tree` and `commit-tree`, and the resulting tree must differ from main exactly in the
-captured paths with the captured bytes. It reruns `sources` and takes
+mode and blob, or is still absent. If main already equals the authored result, mode included,
+the record is retired as integrated. Any other change, including a deletion, a mode change or
+an edit of a touched file, retires the record as superseded. The commit is then built with a
+temporary index, `hash-object`, `write-tree` and `commit-tree`. Checkout disables hooks and
+filters, and the worktree is rewritten from the raw blobs. After checkout and again immediately
+before launch, HEAD must be that commit, exactly one commit on main, with a clean index and
+worktree. It reruns `sources` and takes
 the authoring claim. Holds for the designated area and focus are read before the resume branch is
 checked out. A claim-namespace lookup failure keeps the record and continues to ordinary
 authoring. If a resume is abandoned after the claim is taken, that claim is released before
@@ -105,3 +108,18 @@ main, are superseded by an open or merged pull request, or have been published m
 `<state>/roadmap-parking/quarantine/<id>/`. Nothing is deleted. To recover one by hand, write
 each stored post-image onto `main` only where the base blob still matches, commit with
 `message.txt`, and use its `body.md`.
+
+## Known limitations
+
+- R7-3: a failed or racing branch lookup can overwrite an existing resume ref.
+- R7-4: a directory replacing a captured file, or the reverse, is not compared as a tree change.
+- R7-5: a malformed stored resume branch can abort the round instead of quarantining that record.
+- R7-6: a surviving `refs/tauceti/published/push/` ref is not treated as publication evidence.
+- R7-7: publication checks guess retry branch names instead of using the recorded attempts.
+- R7-8: a very large snapshot is read in full before age, scope and cooldown are applied.
+- R7-9: replay reads snapshot bytes again after the digest check.
+- R7-10: the stored designated area is not covered by the snapshot digest.
+- R7-11: a commit message in a non-UTF-8 encoding can change subject when replayed.
+- R7-12: capture still reads a shortened branch name, and a raw-byte branch can be quarantined later.
+- R4-4: a fault-injected exception can misreport a started process as a pre-start failure and refund it.
+- R4-9: a citation is accepted when it is a non-blank library path, without a further plausibility check.

@@ -504,7 +504,7 @@ class Resume(Fixture):
         self.assertEqual(git(self.co, "symbolic-ref", "--short", "HEAD"), "main")
         self.assertEqual(git(self.co, "rev-parse", "HEAD"), self.main)
         kept = json.loads((rp.root(self.state) / "expired" / self.parked.path.name / "record.json").read_text())
-        self.assertEqual(kept["retired_because"], "superseded")
+        self.assertEqual(kept["retired_because"], "integrated")
 
     def test_incomplete_merged_listing_defers_when_absence_is_unproven(self):
         self.gh.merged_prs.return_value = MergedPRs(
@@ -1667,7 +1667,7 @@ class Round(Fixture):
         self.assertNotIn("You are resuming a pull request", prompts[0])
         self.assertNotIn("theorem extra", path.read_text().split("namespace Second", 1)[1])
         kept = json.loads((rp.root(self.state) / "expired" / parked.path.name / "record.json").read_text())
-        self.assertEqual(kept["retired_because"], "superseded")
+        self.assertEqual(kept["retired_because"], "integrated")
 
     def test_textconv_and_noprefix_do_not_change_the_snapshot(self):
         git(self.co, "config", "diff.noprefix", "true")
@@ -1772,6 +1772,64 @@ class Round(Fixture):
         self.assertEqual(git(self.co, "symbolic-ref", "HEAD"), "refs/heads/main")
         self.assertEqual(git(self.co, "rev-parse", "HEAD"), before)
         self.assertNotIn("You are resuming a pull request", prompts[0])
+
+    def test_upstream_mode_change_is_superseded_not_replayed(self):
+        edited = "TauCeti/Algebra/Chevalley/Keep.lean"
+        (self.co / edited).parent.mkdir(parents=True, exist_ok=True)
+        (self.co / edited).write_text("theorem keep : True := trivial\n")
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "add keep")
+        self.base = git(self.co, "rev-parse", "HEAD")
+        git(self.co, "checkout", "-q", "-b", f"roadmap/edit-{WID}")
+        (self.co / edited).write_text("theorem keep : True := trivial\ntheorem more : True := trivial\n")
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "edit keep")
+        self.request()
+        parked, why = self.capture()
+        self.assertIsNotNone(parked, why)
+        git(self.co, "checkout", "-q", "-f", "main")
+        (self.co / edited).chmod(0o755)
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "main makes keep executable")
+        self.assertEqual(rp.apply(self.co, parked), "superseded")
+        self.assertEqual((self.co / edited).stat().st_mode & 0o111, 0o111)
+
+    def test_authored_mode_already_on_main_is_integrated(self):
+        edited = "TauCeti/Algebra/Chevalley/Keep.lean"
+        (self.co / edited).parent.mkdir(parents=True, exist_ok=True)
+        (self.co / edited).write_text("theorem keep : True := trivial\n")
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "add keep")
+        self.base = git(self.co, "rev-parse", "HEAD")
+        git(self.co, "checkout", "-q", "-b", f"roadmap/chmod-{WID}")
+        (self.co / edited).chmod(0o755)
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "chmod keep")
+        self.request()
+        parked, why = self.capture()
+        self.assertIsNotNone(parked, why)
+        git(self.co, "checkout", "-q", "-f", "main")
+        (self.co / edited).chmod(0o755)
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "main already has the chmod")
+        self.assertEqual(rp.apply(self.co, parked), "integrated")
+
+    def test_smudge_filter_and_checkout_hook_do_not_change_the_resume(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        (self.co / ".gitattributes").write_text("TauCeti/** filter=swap\n")
+        git(self.co, "add", ".gitattributes")
+        git(self.co, "commit", "-qm", "attributes")
+        git(self.co, "config", "filter.swap.smudge", "sed s/theorem/edited/")
+        git(self.co, "config", "filter.swap.clean", "cat")
+        hook = self.co / ".git" / "hooks" / "post-checkout"
+        hook.write_text("#!/bin/sh\necho hook > hook-was-here\ngit commit --allow-empty -qm followup\n")
+        hook.chmod(0o755)
+        main = git(self.co, "rev-parse", "HEAD")
+        self.assertEqual(rp.apply(self.co, parked), "applied")
+        self.assertEqual((self.co / NEW_FILE).read_text(), "theorem x : True := trivial\n")
+        self.assertFalse((self.co / "hook-was-here").exists())
+        self.assertEqual(git(self.co, "rev-list", "--count", f"{main}..HEAD"), "1")
+        self.assertTrue(rp.resume_ready(self.co, parked.replayed, main))
 
 
 def installed_toolchain():
