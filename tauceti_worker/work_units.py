@@ -318,24 +318,56 @@ def _claim_scope(w) -> str:
     return peer_claims.scope_of(getattr(w, "gh", None))
 
 
-def _note_published(w, pr: int, head: str, at: float, *, shared: bool = True, through: int | None = None) -> None:
-    """Record that `head`'s verdict was published, and the reply coverage that publication answered.
+def _receipt_policy(w) -> str | None:
+    from .survey import signer_policy_key
 
-    Contest eligibility uses `through`, not the receipt time. The time only bounds the ordinary
-    unchanged-head skip. Without the records the next survey re-dispatches and the engine re-checks.
+    return signer_policy_key(w.rs)
+
+
+def _note_published(
+    w,
+    pr: int,
+    head: str,
+    at: float,
+    *,
+    shared: bool = True,
+    through: int | None = None,
+    unchanged: bool = False,
+) -> None:
+    """Record that `head`'s verdict was published.
+
+    Coverage is stored only with the signer policy that counted a fresh board.
+    An unchanged verdict also lets the receipt time answer replies already present.
+    A changed partial round stores coverage only, so a later reply stays pending.
     """
+    policy = _receipt_policy(w)
     if shared:
-        peer_claims.note_unchanged_review(_claim_scope(w), pr, head, now=at, through=through)
+        peer_claims.note_unchanged_review(
+            _claim_scope(w), pr, head, now=at, through=through, policy=policy, unchanged=unchanged
+        )
     record = getattr(w.counters, "record_unchanged_review", None)
     if record:
         try:
-            record(pr, head, at=at, through=through)
+            record(pr, head, at=at, through=through, policy=policy, unchanged=unchanged)
         except OSError:
             pass
 
 
+def _trusted_coverage(w, meta, head: str) -> int | None:
+    """Current-head `replies_through` from fresh metadata, or None when it must not be recorded."""
+    if getattr(meta, "provenance", None) != "fresh":
+        return None
+    data = getattr(meta, "data", None)
+    if not isinstance(data, dict) or str(data.get("head_sha") or "") != head:
+        return None
+    if _receipt_policy(w) is None:
+        return None
+    through = data.get("replies_through")
+    return through if isinstance(through, int) else None
+
+
 def _live_board_through(w, pr: int, head: str) -> int | None:
-    """`replies_through` from a direct read of the current-head board, or None."""
+    """Fresh direct `replies_through` for `head`, or None. Stale metadata records no coverage."""
     from .github_transport import read_context
 
     reader = getattr(w.rs, "gh_meta", None)
@@ -346,19 +378,28 @@ def _live_board_through(w, pr: int, head: str) -> int | None:
             meta = reader(pr, force=True)
     except (OSError, TypeError, ValueError, AttributeError):
         return None
-    data = getattr(meta, "data", None)
-    if not isinstance(data, dict) or str(data.get("head_sha") or "") != head:
-        return None
-    through = data.get("replies_through")
-    return through if isinstance(through, int) else None
+    return _trusted_coverage(w, meta, head)
 
 
-def _published_through(w, pr: int, head: str, meta: dict | None = None) -> int | None:
-    """Answered-reply coverage from the current-head board, else from a live receipt."""
-    from .survey import _unchanged_review_through, answered_through
+def _contest_pending(w, pr: int, head: str, reply, meta) -> bool:
+    """Whether `reply` is still unanswered, using the board and this head's receipt."""
+    from .survey import (
+        _receipt_answers_contests,
+        _unchanged_review_through,
+        answered_through,
+        contest_reply_pending,
+        signer_policy_key,
+    )
 
-    board = meta if isinstance(meta, dict) else w.rs.gh_meta(pr, force=True).data
-    return answered_through(board, head, _unchanged_review_through(w.counters, pr, head, _claim_scope(w)))
+    policy = signer_policy_key(w.rs)
+    scope = _claim_scope(w)
+    through = answered_through(
+        getattr(meta, "data", meta) if meta is not None else None,
+        head,
+        _unchanged_review_through(w.counters, pr, head, scope, policy),
+    )
+    receipt_at, unchanged = _receipt_answers_contests(w.counters, pr, head, scope, policy)
+    return contest_reply_pending(reply, through, receipt_at=receipt_at, unchanged=unchanged)
 
 
 def _fix_cap_spent(w, c: Candidate) -> bool:
@@ -1848,19 +1889,22 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
         and meta.provenance not in ("stale", "fetch_failed", "missing")
         and w.rs.ledger_clean_head(c.pr) == c.head
     ):
-        # Survey may have offered an ordinary review from a stale previous-head board.
-        # The direct read can show this head already reviewed while a contest is still
-        # pending, so reclassify from live review comments before skipping.
+        # Same skip as base. Do not promote this ordinary candidate into a contest:
+        # caps, rubric charges and publisher priority stay with survey's contest path.
+        # Record the fresh board so the next survey can honor the receipt. If a live
+        # reply is still pending, record coverage only: the receipt time must not hide it.
+        log(f"  review #{c.pr}: this head was reviewed since the survey read it — skipping")
         reply = w.rs.newest_contest_reply(c.pr, force=True)
-        from .survey import contest_reply_pending
-
-        if contest_reply_pending(reply, _published_through(w, c.pr, c.head, meta.data)):
-            c.contest = reply["rubric"]
-            c.contest_reply_id = reply["id"]
-            log(f"  review #{c.pr}: live read found an unanswered contest on {c.contest}")
-        else:
-            log(f"  review #{c.pr}: this head was reviewed since the survey read it — skipping")
-            return False
+        pending = _contest_pending(w, c.pr, c.head, reply, meta)
+        _note_published(
+            w,
+            c.pr,
+            c.head,
+            observed,
+            through=_trusted_coverage(w, meta, c.head),
+            unchanged=not pending,
+        )
+        return False
     # The head the survey saw. A contributor pushing since then makes every verdict below describe a
     # commit that is no longer there, and _do_fixlike would check the NEW head out and work on it.
     from .github_transport import read_context
@@ -1901,9 +1945,7 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
         pending_contest = False
         if blocking and str(meta.data.get("head_sha") or "") == c.head:
             reply = w.rs.newest_contest_reply(c.pr, force=True)
-            from .survey import contest_reply_pending
-
-            pending_contest = contest_reply_pending(reply, _published_through(w, c.pr, c.head, meta.data))
+            pending_contest = _contest_pending(w, c.pr, c.head, reply, meta)
         attempts = w.counters.read(f"fix-{c.pr}-{c.head[:12]}")
         disp, why = fix_disposition(
             meta,
@@ -1925,25 +1967,21 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
         reply = w.rs.newest_contest_reply(c.pr, force=True)
         if not reply or reply.get("id") != c.contest_reply_id:
             log(f"  review #{c.pr}: the contested reply is gone on a fresh read — skipping")
+            remember = getattr(w.rs, "remember_direct_contest", None)
+            if callable(remember):
+                remember(c.pr, c.head, reply)
             return False
-        # The same two tests the survey made, against state that has moved since it made them: a peer's
-        # review may have adjudicated this reply already (its watermark passes the reply id), and a
-        # peer's 👀 claim may have landed on it after the survey looked.
-        from .survey import contest_reply_pending
-
-        through = _published_through(w, c.pr, c.head, meta.data)
-        if not contest_reply_pending(reply, through):
+        # The same tests the survey made, against state that has moved since it made them.
+        if not _contest_pending(w, c.pr, c.head, reply, meta):
             log(f"  review #{c.pr}: this contest was adjudicated since the survey — skipping")
             if w.rs.ledger_clean_head(c.pr) == c.head:
-                # Spare the next surveys the same fresh reads. Record the coverage the live
-                # board actually shows, not a timestamp that could hide a later reply.
-                board_through = meta.data.get("replies_through")
                 _note_published(
                     w,
                     c.pr,
                     c.head,
                     observed,
-                    through=board_through if isinstance(board_through, int) else through,
+                    through=_trusted_coverage(w, meta, c.head),
+                    unchanged=True,
                 )
             return False
         age = w.gh.fresh_claim_age(c.contest_reply_id)
@@ -2632,7 +2670,13 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
                 # The guard record governs a diff-guard outcome, green build included.
                 through = _live_board_through(w, pr, head)
                 _note_published(
-                    w, pr, head, github_started, shared=result.get("outcome") != "diff-guard", through=through
+                    w,
+                    pr,
+                    head,
+                    github_started,
+                    shared=result.get("outcome") != "diff-guard",
+                    through=through,
+                    unchanged=True,
                 )
                 w.rs.bust(pr)
                 from .activity import select
@@ -2664,10 +2708,10 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
                 # is dropped. Just bump the contest caps.
                 w.counters.incr(f"review-contest-{pr}")
                 w.counters.incr(f"review-contest-{pr}-{c.contest}")
-                # Record only the coverage the published board shows. A partial round that halted
-                # before a later rubric ran leaves replies_through at the replies it actually
-                # answered, so a newer contest on an unrun rubric stays pending.
-                _note_published(w, pr, head, github_started, through=_live_board_through(w, pr, head))
+                # Coverage only. A partial round that halted before a later rubric ran
+                # leaves replies_through at the replies it answered, and the receipt time
+                # must not hide the reply that round never reached.
+                _note_published(w, pr, head, github_started, through=_live_board_through(w, pr, head), unchanged=False)
             w.rs.bust(pr)
         elif blocked_since(github_started) or (app_env and review_app.blocked_since(github_started)):
             raise NoProgress(f"review #{pr}: GitHub API exhausted — waiting for reset, not charged to the PR")

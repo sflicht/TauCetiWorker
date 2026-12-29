@@ -84,16 +84,21 @@ def pr_row(head=HEAD):
     }
 
 
-def offered(comments, contest, *, head=HEAD, receipt=None, receipt_head=None, through=None):
+def offered(
+    comments, contest, *, head=HEAD, receipt=None, receipt_head=None, through=None, unchanged=True, policy="all"
+):
     facts = {**summarize(comments, []), "contest": contest, "issue_complete": True, "review_complete": True}
     row = {"contract": "tauceti-survey-facts/v1", "pr": pr_row(head), "review": facts}
     with (
         tempfile.TemporaryDirectory() as tmp,
-        patch.dict(os.environ, {"TAUCETI_GITHUB_STATE_URL": "https://state.test"}),
+        patch.dict(
+            os.environ,
+            {"TAUCETI_GITHUB_STATE_URL": "https://state.test", "TAUCETI_SCOREBOARD_SIGNERS": "*"},
+        ),
     ):
         cfg = SimpleNamespace(wid="test", sbcache=Path(tmp) / "sb", store_dir=Path(tmp) / "review", state=Path(tmp))
         if receipt is not None:
-            payload = {"head": receipt_head or head, "at": receipt}
+            payload = {"head": receipt_head or head, "at": receipt, "unchanged": unchanged, "policy": policy}
             if through is not None:
                 payload["through"] = through
             Path(tmp, "review-unchanged-69106.json").write_text(json.dumps(payload))
@@ -138,6 +143,7 @@ check(
         {"id": 30, "rubric": "reuse", "created_at": REPLY_AT},
         receipt=RECEIPT_AT,
         through=20,
+        unchanged=False,
     ),
     [(69106, "reuse", 30, "author contest on reuse")],
 )
@@ -250,7 +256,10 @@ def survey_then_dispatch(mirror_board, live_board, reply):
         pr_view=lambda *_a, **_k: {"headRefOid": HEAD, "isDraft": False, "state": "OPEN", "labels": []},
     )
     with (
-        patch.dict(os.environ, {"TAUCETI_GITHUB_STATE_URL": "https://state.test"}),
+        patch.dict(
+            os.environ,
+            {"TAUCETI_GITHUB_STATE_URL": "https://state.test", "TAUCETI_SCOREBOARD_SIGNERS": "*"},
+        ),
         patch("tauceti_worker.github_state.read_survey", return_value=(True, [row])),
         patch.object(survey, "me", return_value="science"),
         patch.object(survey, "can_push", return_value=False),
@@ -260,7 +269,8 @@ def survey_then_dispatch(mirror_board, live_board, reply):
         )
     candidate = surveyed.reviewable.actionable[0]
     worker = SimpleNamespace(rs=ReviewState(cfg, gh), gh=gh, counters=survey.Counters(cfg), cfg=cfg)
-    taken = _still_actionable("review", worker, surveyed, candidate)
+    with patch.dict(os.environ, {"TAUCETI_SCOREBOARD_SIGNERS": "*"}):
+        taken = _still_actionable("review", worker, surveyed, candidate)
     return directory, candidate, taken
 
 
@@ -274,10 +284,21 @@ with directory:
         (69106, "ready for review, head not cleanly reviewed"),
     )
     check(
-        "dispatch reclassifies that ordinary candidate as the live pending contest",
+        "dispatch does not promote that ordinary candidate into a contest",
         (taken, candidate.contest, candidate.contest_reply_id),
-        (True, "placement", 20),
+        (False, "", 0),
     )
+    receipt = json.loads((Path(directory.name) / "review-unchanged-69106.json").read_text())
+    check(
+        "the ordinary skip records coverage without treating a pending reply as unchanged",
+        (receipt.get("through"), receipt.get("unchanged"), receipt.get("policy")),
+        (10, False, "all"),
+    )
+check(
+    "the next survey offers the still-pending reply as a contest, where caps apply",
+    offered([STALE], pending_reply, receipt=RECEIPT_AT, through=10, unchanged=False),
+    [(69106, "placement", 20, "author contest on placement")],
+)
 
 directory, worker, sv, candidate, reads = dispatch_with_mirror([FRESH], [FRESH], REPLY)
 with directory:
@@ -285,6 +306,51 @@ with directory:
     receipt = json.loads((Path(worker.cfg.state) / "review-unchanged-69106.json").read_text())
 check("dispatch skips a contest the fresh board already answered", taken, False)
 check("the completion receipt records the board coverage", receipt.get("through"), REPLY_ID)
+check("the completion receipt is keyed to the signer policy", receipt.get("policy"), "all")
+
+# A stale integer watermark must not hide a receipt that recorded no coverage.
+check(
+    "an unchanged receipt answers a reply older than the receipt despite a stale integer watermark",
+    offered(
+        [board(HEAD, 10, "2026-12-28T11:20:19Z", 9)],
+        {"id": 20, "rubric": "placement", "created_at": REPLY_AT},
+        receipt=RECEIPT_AT,
+    ),
+    [],
+)
+check(
+    "a receipt from another signer policy does not cover the reply",
+    offered(
+        [board(HEAD, 10, "2026-12-28T11:20:19Z", 9)],
+        {"id": 20, "rubric": "placement", "created_at": NEW_REPLY_AT},
+        receipt=RECEIPT_AT,
+        through=100,
+        policy="other-policy",
+        unchanged=False,
+    ),
+    [(69106, "placement", 20, "author contest on placement")],
+)
+
+from tauceti_worker.work_units import _trusted_coverage
+
+stale_meta = SimpleNamespace(provenance="stale", data={"head_sha": HEAD, "replies_through": 100})
+fresh_meta = SimpleNamespace(provenance="fresh", data={"head_sha": HEAD, "replies_through": 20})
+policy_worker = SimpleNamespace(rs=SimpleNamespace(_signers=lambda: None, _signed_by=lambda _s: None))
+check("stale metadata records no coverage", _trusted_coverage(policy_worker, stale_meta, HEAD), None)
+check("fresh metadata records its watermark", _trusted_coverage(policy_worker, fresh_meta, HEAD), 20)
+
+from tauceti_worker import peer_claims
+
+with tempfile.TemporaryDirectory() as shared:
+    os.environ["TAUCETI_GITHUB_SHARED_DIR"] = shared
+    peer_claims.note_unchanged_review(
+        "org/repo", 69106, HEAD, now=RECEIPT_AT, through=20, policy="all", unchanged=False
+    )
+    path = next(Path(shared).rglob("*.json"))
+    payload = json.loads(path.read_text())
+    check("peer coverage is published in the same receipt write", payload.get("through"), 20)
+    check("a coverage receipt stays valid JSON", isinstance(payload.get("expires_at"), (int, float)), True)
+    os.environ.pop("TAUCETI_GITHUB_SHARED_DIR", None)
 
 print("PASS: stale mirrored boards do not reopen a receipt-closed contest" if not fails else f"{fails} failed")
 raise SystemExit(1 if fails else 0)

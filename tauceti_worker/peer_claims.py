@@ -194,15 +194,20 @@ def _head_record_path(kind: str, scope: str, pr: int, head: str) -> Path | None:
     return Path(shared) / _HEAD_RECORD_DIRS[kind] / (_key(scope, f"{kind}/{pr}/{head}") + ".json")
 
 
-def _note_head(kind: str, ttl: int, scope: str, pr: int, head: str, now: float | None) -> None:
+def _note_head(
+    kind: str, ttl: int, scope: str, pr: int, head: str, now: float | None, extra: dict | None = None
+) -> None:
     path = _head_record_path(kind, scope, pr, head)
     if path is None:
         return
     stamp = time.time() if now is None else now
+    payload = {"expires_at": stamp + ttl}
+    if extra:
+        payload.update(extra)
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-        temporary.write_text(json.dumps({"expires_at": stamp + ttl}))
+        temporary.write_text(json.dumps(payload))
         os.replace(temporary, path)
         if random.random() < 0.02:
             for old in path.parent.glob("*.json"):
@@ -244,35 +249,69 @@ def diff_guarded(scope: str, pr: int, head: str, *, now: float | None = None) ->
 
 
 def note_unchanged_review(
-    scope: str, pr: int, head: str, *, now: float | None = None, through: int | None = None
+    scope: str,
+    pr: int,
+    head: str,
+    *,
+    now: float | None = None,
+    through: int | None = None,
+    policy: str | None = None,
+    unchanged: bool = False,
 ) -> None:
     """Record that the review engine found this exact head's verdict already published."""
-    _note_head("unchanged", UNCHANGED_REVIEW_TTL_S, scope, pr, head, now)
-    if not isinstance(through, int):
-        return
+    extra = {}
+    if isinstance(policy, str) and policy:
+        extra["policy"] = policy
+    if isinstance(through, int) and isinstance(policy, str) and policy:
+        extra["through"] = through
+    extra["unchanged"] = bool(unchanged)
+    _note_head("unchanged", UNCHANGED_REVIEW_TTL_S, scope, pr, head, now, extra)
+
+
+def unchanged_review_closed(scope: str, pr: int, head: str, *, now: float | None = None) -> bool:
+    """Whether this head's live receipt came from an unchanged verdict."""
+    if not unchanged_review_noted(scope, pr, head, now=now):
+        return False
     path = _head_record_path("unchanged", scope, pr, head)
     if path is None:
-        return
+        return False
     try:
         payload = json.loads(path.read_text())
-        if isinstance(payload, dict):
-            payload["through"] = through
-            path.write_text(json.dumps(payload))
-    except (OSError, ValueError, TypeError):
-        pass
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(payload, dict) and payload.get("unchanged", True) is True
 
 
-def unchanged_review_through(scope: str, pr: int, head: str, *, now: float | None = None) -> int | None:
-    """The answered-reply watermark recorded with this head's unchanged-review receipt."""
+def unchanged_review_policy(scope: str, pr: int, head: str, *, now: float | None = None) -> str | None:
+    """The signer policy stored with this head's live receipt, or None."""
     if not unchanged_review_noted(scope, pr, head, now=now):
         return None
     path = _head_record_path("unchanged", scope, pr, head)
     if path is None:
         return None
     try:
-        through = json.loads(path.read_text()).get("through")
+        policy = json.loads(path.read_text()).get("policy")
     except (OSError, ValueError, AttributeError):
         return None
+    return policy if isinstance(policy, str) and policy else None
+
+
+def unchanged_review_through(
+    scope: str, pr: int, head: str, *, now: float | None = None, policy: str | None = None
+) -> int | None:
+    """The answered-reply watermark recorded under `policy`, if that receipt is still live."""
+    if not isinstance(policy, str) or not policy or not unchanged_review_noted(scope, pr, head, now=now):
+        return None
+    path = _head_record_path("unchanged", scope, pr, head)
+    if path is None:
+        return None
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("policy") != policy:
+        return None
+    through = payload.get("through")
     return through if isinstance(through, int) else None
 
 

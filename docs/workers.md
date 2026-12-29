@@ -146,10 +146,12 @@ work (bump work and priority reviews) and returns to its focus area when none is
 Everything else that
 guards a review still applies: the build must be green, one worker claims each head, an
 unchanged head is not reviewed again, a review that errors backs off, and contest replies are
-still answered. A contest reply is offered only when it is past the current-head
-scoreboard `replies_through` watermark or the coverage recorded on this head's
-unchanged-review receipt. Dispatch re-reads the selected PR's issue comments from GitHub
-rather than the shared mirror. Only reviews move: fixes, CI repairs and rebases of a priority PR keep their
+still answered. A contest reply is offered when it is past the current-head
+scoreboard `replies_through` watermark and past the coverage recorded on this head's
+unchanged-review receipt. A receipt from an unchanged verdict also answers a reply that
+was already present when the receipt was written. Dispatch re-reads the selected PR's
+issue comments from GitHub rather than the shared mirror, and does not turn an ordinary
+candidate into a contest. Only reviews move: fixes, CI repairs and rebases of a priority PR keep their
 usual place, so the fleet does not race other agents pushing to it. Labels are read with each
 round's survey (GitHub's shared state takes label changes from webhooks), so a newly labelled
 PR is picked up by the next worker to start a round.

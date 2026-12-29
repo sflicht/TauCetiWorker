@@ -38,8 +38,11 @@ facts can replace full histories. Global automatic discovery requests `stages=""
 so the broader scan creates no per-PR history hydration demand. Only completely
 cached histories enter review/fix classification; contest reaction claims are
 checked for the selected candidate at dispatch, which re-reads that PR's issue comments
-directly from GitHub. A contest reply stays pending only when it is past the current-head
-scoreboard `replies_through` watermark or the coverage recorded on that head's receipt.
+directly from GitHub. A contest reply stays pending when it is past the current-head
+scoreboard `replies_through` watermark and past the coverage recorded on that head's
+receipt. An unchanged-review receipt also answers a reply that was already present when
+the receipt was written, even if a stale mirrored watermark is an integer below the reply.
+Coverage is reused only under the signer policy that recorded it.
 Missing necessary coverage is
 reported and prevents new authoring, while known actionable work can proceed.
 The configured shared service becoming unavailable pauses global discovery;

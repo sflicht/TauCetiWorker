@@ -183,6 +183,30 @@ class ReviewState:
         # PRs whose newest thread read failed; refresh_index counts these, not the absence of an
         # indexed thread (a read the shared read cache answered is not re-indexed, by design).
         self.thread_failures: set[int] = set()
+        self._direct_contests: dict[int, tuple[float, str, dict | None]] = {}
+
+    def remember_direct_contest(self, pr: int, head: str, contest: dict | None) -> None:
+        """Keep the contest a direct dispatch read saw, so the next survey is not stuck on a lagging mirror."""
+        self._direct_contests[pr] = (time.time(), head, contest if isinstance(contest, dict) else None)
+        try:
+            path = Path(self.cfg.state) / f"contest-direct-{pr}.json"
+            path.write_text(json.dumps({"at": time.time(), "head": head, "contest": contest}))
+        except (OSError, TypeError, AttributeError):
+            pass
+
+    def _direct_contest(self, pr: int):
+        """`(remembered, contest)` from a recent direct read. `remembered` is false when none is live."""
+        remembered = self._direct_contests.get(pr)
+        if remembered is None:
+            try:
+                payload = json.loads((Path(self.cfg.state) / f"contest-direct-{pr}.json").read_text())
+                remembered = (float(payload["at"]), str(payload.get("head") or ""), payload.get("contest"))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                return False, None
+        at, _head, contest = remembered
+        if time.time() - at > 900:
+            return False, None
+        return True, contest if isinstance(contest, dict) else None
 
     @contextlib.contextmanager
     def cache_only(self):
@@ -712,9 +736,15 @@ class ReviewState:
         {'id', 'rubric', 'created_at'} of the newest such reply."""
         if force:
             self._survey_facts.pop(pr, None)
+        remembered, direct = (False, None) if force else self._direct_contest(pr)
         facts = self._survey_facts.get(pr)
         if facts and facts.get("review_complete"):
-            return facts.get("contest")
+            contest = facts.get("contest")
+            if remembered and (contest or {}).get("id") != (direct or {}).get("id"):
+                return direct
+            return contest
+        if remembered:
+            return direct
         sc = None if force else self._sidecar(self._contest_path(pr), pr)
         if sc is not None and "contest" in sc:
             return sc["contest"]
