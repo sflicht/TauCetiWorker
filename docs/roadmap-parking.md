@@ -41,9 +41,11 @@ the worker keeps the commit only if all hold:
   fails, every output line is a recognised finding or progress line, and every cited file is a
   tracked library file on the base that the commit does not change.
 
-It then stores `change.patch` as raw `format-patch` bytes, a SHA-256 of those bytes, plus `body.md`
-and `record.json`, under `<state>/roadmap-parking/parked/<id>/`. Records whose patch digest,
-branch, head, citations or launch counter are damaged are quarantined.
+It then stores the pure binary diff (`git diff --binary --full-index`) as `change.patch`, the
+commit message as `message.txt`, the sorted changed-path list in `record.json`, a SHA-256 of
+those three, plus `body.md`, under `<state>/roadmap-parking/parked/<id>/`. Records whose digest,
+branch, head, citations or launch counter are damaged are quarantined. A missing `checked_at`
+is treated as oldest and does not quarantine the record.
 
 ## Resume
 
@@ -63,17 +65,22 @@ Without launching an agent it checks that no open or merged pull request carries
 merged listing is used for both the marker check and coverage. A truncated listing that cannot
 prove absence defers the record and records the recheck time. Among records eligible for this
 round's scope, the worker picks the one with the oldest `checked_at` (a missing time counts as
-oldest; ties break by directory name). Every path that consumes the check updates `checked_at`.
-A merged partial marker does not complete the target, matching target-list semantics. The first
-eligible superseded record ends the scan and the round authors fresh work. The worker verifies
-the patch digest, applies the patch detached on the prepared base with whitespace repair disabled,
-and requires exactly one new single-parent commit with a nonempty diff that still changes only
-library files. A clean replay is retired as already integrated only when the resulting tree equals
+oldest; ties break by directory name). A record is ineligible when it is expired, exhausted,
+superseded or published, even if moving it to `expired/` failed; an existing retirement reason
+is never overwritten. `checked_at` is written before the duplicate check and the guard. If that
+write fails, the record is skipped for this process and the next candidate is tried. A merged
+partial marker does not complete the target, matching target-list semantics. The first eligible
+superseded record ends the scan and the round authors fresh work. The worker verifies the digest,
+applies the binary diff with `git apply --index --whitespace=nowarn`, commits with the saved
+message, and requires the staged path set to equal the captured list and to stay inside
+`TauCeti/`. A clean replay is retired as already integrated only when the resulting tree equals
 the prepared tree; any other successful topology is quarantined. It reruns `sources` and takes
 the authoring claim. Holds for the designated area and focus are read before the resume branch is
 checked out. A claim-namespace lookup failure keeps the record and continues to ordinary
-authoring. If any step fails, the checkout is restored exactly as prepared (the round stops if
-that cannot be confirmed). If all pass, the commit gets a fresh local branch and the agent runs
+authoring. If a resume is abandoned after the claim is taken, that claim is released before
+fresh authoring. Everything between checking out the resume branch and the agent launch restores
+the prepared checkout on failure (the round stops if that cannot be confirmed). If all pass, the
+commit gets a fresh local branch and the agent runs
 `prompts/roadmap-resume.md`: full local verification on current `main`, then the usual
 `git-safe-push` and `gh-safe-pr-create`. The launch is charged when that resume is prepared. Only
 an `AdmissionUnavailable` or `AgentLaunchUnavailable` raised before the agent process starts
@@ -92,5 +99,5 @@ A record gets two agent launches and lives seven days. Only a typed pre-start re
 before the agent process starts is refunded. A returned refusal costs an attempt. Records that expire, run out of launches, no longer apply, are already on
 main, are superseded by an open or merged pull request, or have been published move to
 `<state>/roadmap-parking/expired/<id>/` with a `retired_because` field; damaged records move to
-`<state>/roadmap-parking/quarantine/<id>/`. Nothing is deleted. To recover one by hand, `git am`
-its `change.patch` on `main` and use its `body.md`.
+`<state>/roadmap-parking/quarantine/<id>/`. Nothing is deleted. To recover one by hand, apply
+`change.patch` on `main`, commit with `message.txt`, and use its `body.md`.

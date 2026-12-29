@@ -68,10 +68,8 @@ _MAX_TIMESTAMP = 1e12
 _CITED = re.compile(r"^(?:local-checks: )?(?P<path>[^\s:][^:\n]*\.lean)(?::\d+)?: ")
 # What a failing `sources` run prints besides its findings.
 _PROGRESS = ("scope: ", "check-imports: all local imports exist")
-# How `git am --3way` reports a patch that no longer fits, as opposed to a lock, disk or identity error.
-_CONFLICT = re.compile(
-    r"patch does not apply|patch failed|Failed to merge|CONFLICT|could not build fake ancestor", re.I
-)
+# How `git apply` reports a patch that no longer fits, as opposed to a lock, disk or identity error.
+_CONFLICT = re.compile(r"patch does not apply|patch failed|error:.*apply|does not match index", re.I)
 
 
 def root(state: Path) -> Path:
@@ -155,6 +153,10 @@ class Parked:
         return self.path / "change.patch"
 
     @property
+    def message(self) -> Path:
+        return self.path / "message.txt"
+
+    @property
     def body(self) -> Path:
         return self.path / "body.md"
 
@@ -231,7 +233,7 @@ def _changed(checkout: Path, base: str) -> list[str]:
         capture_output=True,
         check=True,
     ).stdout
-    return [os.fsdecode(p) for p in raw.split(b"\0") if p]
+    return sorted(os.fsdecode(p) for p in raw.split(b"\0") if p)
 
 
 def _exists(checkout: Path, base: str, path: str) -> bool:
@@ -328,10 +330,13 @@ def capture(
     with tempfile.TemporaryDirectory(prefix=".pending-", dir=parked_dir) as tmp:
         staged = Path(tmp) / "record"
         staged.mkdir()
-        patch = _git_bytes(checkout, "format-patch", "-1", "--stdout", "--binary", "HEAD")
-        patch = patch if patch.endswith(b"\n") else patch + b"\n"
-        record["patch_sha256"] = hashlib.sha256(patch).hexdigest()
+        patch = _git_bytes(checkout, "diff", "--binary", "--full-index", base, head)
+        message = _git_bytes(checkout, "log", "-1", "--format=%B", head)
+        paths = sorted(changed)
+        record["changed"] = paths
+        record["patch_sha256"] = payload_digest(patch, message, paths)
         (staged / "change.patch").write_bytes(patch)
+        (staged / "message.txt").write_bytes(message)
         (staged / "body.md").write_text(body)
         atomic_json(staged / "record.json", record)
         os.replace(staged, final)
@@ -354,9 +359,10 @@ def _valid_record(path: Path, record: object) -> bool:
         return False
     if not valid_resume_branch(record["branch"], record["worker"]):
         return False
-    for key in ("created_at", "checked_at"):
-        if not bounded_timestamp(record.get(key)):
-            return False
+    if not bounded_timestamp(record.get("created_at")):
+        return False
+    if "checked_at" in record and not bounded_timestamp(record.get("checked_at")):
+        return False
     if "launches" not in record:
         return False
     launches = record.get("launches")
@@ -368,16 +374,28 @@ def _valid_record(path: Path, record: object) -> bool:
     cited = blocked.get("cited")
     if not isinstance(cited, list) or not cited or any(not isinstance(item, str) or not item.strip() for item in cited):
         return False
-    if not (path / "change.patch").is_file() or not (path / "body.md").is_file():
+    if (
+        not (path / "change.patch").is_file()
+        or not (path / "message.txt").is_file()
+        or not (path / "body.md").is_file()
+    ):
+        return False
+    paths = record.get("changed")
+    if (
+        not isinstance(paths, list)
+        or not paths
+        or paths != sorted(paths)
+        or any(not isinstance(item, str) or not item for item in paths)
+    ):
         return False
     digest = record.get("patch_sha256")
     if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
         return False
-    if hashlib.sha256((path / "change.patch").read_bytes()).hexdigest() != digest:
+    if payload_digest((path / "change.patch").read_bytes(), (path / "message.txt").read_bytes(), paths) != digest:
         return False
     try:
         body = (path / "body.md").read_text()
-    except (OSError, UnicodeDecodeError):
+    except UnicodeDecodeError:
         return False
     if not body.strip():
         return False
@@ -404,17 +422,23 @@ def quarantine(path: Path, *, log=lambda _m: None) -> Path | None:
 def _load(path: Path) -> Parked | None:
     try:
         record = json.loads((path / "record.json").read_text())
-    except ValueError:
+    except (ValueError, RecursionError, TypeError, UnicodeDecodeError):
         return None
-    if not _valid_record(path, record):
+    try:
+        if not _valid_record(path, record):
+            return None
+    except RecursionError:
         return None
     return Parked(path, record)
 
 
 def retire(parked: Parked, reason: str) -> Path:
-    """Move a record out of rotation, keeping it for manual recovery."""
-    parked.record.update(retired_at=time.time(), retired_because=reason)
-    parked.save()
+    """Move a record out of rotation, keeping it for manual recovery.
+
+    The first retirement reason is kept. A later call only retries the move."""
+    if not parked.record.get("retired_because"):
+        parked.record.update(retired_at=time.time(), retired_because=reason)
+        parked.save()
     expired = parked.path.parent.parent / "expired"
     expired.mkdir(parents=True, exist_ok=True)
     target = expired / parked.path.name
@@ -470,27 +494,40 @@ def candidates(state: Path, *, now=None, log=lambda _m: None) -> list[Parked]:
         if parked is None:
             quarantine(path, log=log)
             continue
+        if parked.record.get("retired_because"):
+            try:
+                retire(parked, parked.record["retired_because"])
+            except OSError as error:
+                log(f"roadmap parking: cannot move retired record {path.name} ({error})")
+            continue
         try:
             created = float(parked.record["created_at"])
-            checked = float(parked.record["checked_at"])
+            checked = float(parked.record["checked_at"]) if "checked_at" in parked.record else 0.0
             launches = int(parked.record["launches"])
         except (TypeError, ValueError, KeyError, OverflowError):
             quarantine(path, log=log)
             continue
-        if now - created > MAX_AGE_S:
-            log(
-                f"roadmap parking: {parked.record['focus']}/{parked.record['id']} expired; kept at {retire(parked, 'expired')}"
-            )
-            continue
-        if launches >= MAX_LAUNCHES:
-            log(
-                f"roadmap parking: {parked.record['focus']}/{parked.record['id']} exhausted; kept at {retire(parked, 'exhausted')}"
-            )
+        if now - created > MAX_AGE_S or launches >= MAX_LAUNCHES:
+            reason = "expired" if now - created > MAX_AGE_S else "exhausted"
+            try:
+                kept = retire(parked, reason)
+            except OSError as error:
+                log(
+                    f"roadmap parking: {parked.record['focus']}/{parked.record['id']} is {reason} "
+                    f"but could not be moved ({error})"
+                )
+                continue
+            log(f"roadmap parking: {parked.record['focus']}/{parked.record['id']} {reason}; kept at {kept}")
             continue
         if now - checked < RECHECK_S:
             continue
         found.append(parked)
-    found.sort(key=lambda parked: (float(parked.record.get("checked_at") or 0), parked.path.name))
+    found.sort(
+        key=lambda parked: (
+            float(parked.record["checked_at"]) if "checked_at" in parked.record else 0.0,
+            parked.path.name,
+        )
+    )
     return found
 
 
@@ -525,8 +562,20 @@ class Unavailable(Exception):
 
 def head_state(checkout: Path) -> tuple[str | None, str]:
     """(attached branch or None when detached, HEAD commit): what `restore` must put back."""
-    branch = _git(checkout, "symbolic-ref", "-q", "--short", "HEAD", check=False) or None
-    return branch, _git(checkout, "rev-parse", "HEAD")
+    symbolic = subprocess.run(
+        ["git", "-C", str(checkout), "symbolic-ref", "-q", "--short", "HEAD"], capture_output=True, text=True
+    )
+    if symbolic.returncode == 0:
+        branch = symbolic.stdout.strip() or None
+    elif symbolic.returncode == 1:
+        branch = None
+    else:
+        raise Unavailable(f"cannot read the checkout branch ({(symbolic.stderr or symbolic.stdout).strip()})")
+    try:
+        head = _git(checkout, "rev-parse", "HEAD")
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise Unavailable(f"cannot read HEAD ({error})") from error
+    return branch, head
 
 
 def apply(checkout: Path, parked: Parked) -> str:
@@ -550,10 +599,8 @@ def apply(checkout: Path, parked: Parked) -> str:
             str(checkout),
             "-c",
             "apply.whitespace=nowarn",
-            "am",
-            "-q",
-            "--3way",
-            "--keep-cr",
+            "apply",
+            "--index",
             "--whitespace=nowarn",
             str(parked.patch),
         ],
@@ -561,17 +608,37 @@ def apply(checkout: Path, parked: Parked) -> str:
         text=True,
     )
     if result.returncode == 0:
-        if applied_commit(checkout, before):
+        try:
+            staged = _changed_index(checkout)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise Unavailable(f"cannot read the staged replay ({error})") from error
+        expected = list(parked.record.get("changed") or [])
+        if not staged and trees_equal(checkout, before):
+            return "integrated"
+        if staged != expected or any(not path.startswith(LIBRARY_PREFIX) for path in staged):
+            _git(checkout, "reset", "--hard", "-q", before)
+            return "unexpected"
+        try:
+            _git(checkout, "commit", "-q", "-F", str(parked.message))
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise Unavailable(f"cannot commit the replayed change ({error})") from error
+        if applied_commit(checkout, before) and _changed(checkout, before) == expected:
             return "applied"
         if trees_equal(checkout, before):
             return "integrated"
         return "unexpected"
-    _git(checkout, "am", "--abort", check=False)
-    if _CONFLICT.search(result.stdout + result.stderr):
-        return "conflict"
-    raise Unavailable(
-        f"git am failed for a reason other than a conflict: {(result.stderr or result.stdout).strip()[-300:]}"
+    _git(checkout, "reset", "--hard", "-q", check=False)
+    reverse = subprocess.run(
+        ["git", "-C", str(checkout), "apply", "--check", "--reverse", str(parked.patch)],
+        capture_output=True,
+        text=True,
     )
+    if reverse.returncode == 0:
+        return "integrated"
+    text = result.stdout + result.stderr
+    if _CONFLICT.search(text) or "already exists" in text:
+        return "conflict"
+    raise Unavailable(f"git apply failed for a reason other than a conflict: {text.strip()[-300:]}")
 
 
 def applied_commit(checkout: Path, base: str) -> bool:
@@ -599,11 +666,12 @@ def restore(checkout: Path, state: tuple[str | None, str]) -> None:
         rebase_apply = Path(_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "rebase-apply"))
         if rebase_apply.exists():
             _git(checkout, "am", "--abort")
+        _git(checkout, "reset", "--hard", "-q", head)
         _git(checkout, "checkout", "-q", "-f", *(("--detach", head) if branch is None else (branch,)))
         _git(checkout, "clean", "-fdxq", "-e", ".lake")
         dirty = _git(checkout, "status", "--porcelain")
         restored = head_state(checkout)
-    except (OSError, subprocess.CalledProcessError) as error:
+    except (OSError, subprocess.CalledProcessError, Unavailable) as error:
         raise Unavailable(f"could not restore the prepared checkout after a parked-commit recheck ({error})") from error
     if restored != state or dirty or rebase_apply.exists():
         raise Unavailable("could not restore the prepared checkout after a parked-commit recheck")
@@ -631,12 +699,38 @@ def start_branch(checkout: Path, parked: Parked) -> str:
     raise Unavailable(f"cannot create a resume branch ({last_error})")
 
 
+def payload_digest(diff: bytes, message: bytes, paths: list[str]) -> str:
+    """SHA-256 of the binary diff, the commit message and the sorted changed-path list."""
+    digest = hashlib.sha256()
+    digest.update(diff)
+    digest.update(b"\0")
+    digest.update(message)
+    digest.update(b"\0")
+    digest.update("\n".join(paths).encode("utf-8", "surrogateescape"))
+    return digest.hexdigest()
+
+
+def _changed_index(checkout: Path) -> list[str]:
+    raw = subprocess.run(
+        ["git", "-C", str(checkout), "diff", "--cached", "--name-only", "--no-renames", "-z"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    return sorted(os.fsdecode(path) for path in raw.split(b"\0") if path)
+
+
 def patch_matches(parked: Parked) -> bool:
-    """Whether the stored patch still matches the mandatory capture digest."""
+    """Whether the stored diff, message and path list still match the capture digest."""
     digest = parked.record.get("patch_sha256")
-    if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+    paths = parked.record.get("changed")
+    if not isinstance(digest, str) or not _SHA256.fullmatch(digest) or not isinstance(paths, list):
         return False
-    return hashlib.sha256(parked.patch.read_bytes()).hexdigest() == digest
+    return payload_digest(parked.patch.read_bytes(), parked.message.read_bytes(), paths) == digest
+
+
+def replayed_paths(checkout: Path, base: str) -> list[str]:
+    """Sorted paths the replayed commit changes."""
+    return _changed(checkout, base)
 
 
 def library_only_change(checkout: Path, base: str) -> bool:

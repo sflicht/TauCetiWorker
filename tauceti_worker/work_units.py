@@ -5275,6 +5275,18 @@ def restore_prepared_resume(w, parked) -> None:
         raise Die(f"roadmap parking: {error}") from None
 
 
+def release_resume_claim(w) -> None:
+    """Drop a target claim taken for a resume that will not launch."""
+    claims = getattr(w, "claims", None)
+    if claims is None or not getattr(claims, "held", None):
+        return
+    try:
+        claims.stop_heartbeat()
+        claims.release()
+    except Exception as error:  # noqa: BLE001
+        log(f"roadmap parking: could not release the abandoned claim ({type(error).__name__}: {error})")
+
+
 def resume_scope(sv, only: str) -> str:
     """The scope `round_scope` selected, not the area a later authoring draw chose."""
     if sv is None or not hasattr(sv, "_selected_roadmap_scope"):
@@ -5376,11 +5388,20 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
 
     checkout = w.cfg.checkout
 
-    def note_check(parked):
+    def reserve_check(parked):
         try:
             roadmap_parking.mark_checked(parked)
         except OSError as error:
-            log(f"roadmap parking: cannot record the recheck ({error})")
+            log(f"roadmap parking: cannot record the recheck ({error}); skipping this record")
+            return False
+        return True
+
+    def retire_or_keep(parked, reason):
+        try:
+            return roadmap_parking.retire(parked, reason)
+        except OSError as error:
+            log(f"roadmap parking: cannot retire {parked.key[0]}/{parked.key[1]} ({error})")
+            return parked.path
 
     for parked in roadmap_parking.candidates(w.cfg.state, log=log):
         focus, ident = parked.key
@@ -5393,29 +5414,27 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
                 continue
         elif not unrestricted and designated_area != area:
             continue
+        if not reserve_check(parked):
+            continue
         item = TargetItem(focus, ident, "open", "")
         source = _target_reads(w.gh)
         try:
             rows = source.open_prs()
             if rows is None:
-                note_check(parked)
                 return None
             opened = next((d.get("number") for d in rows if parked.key in marker_keys(d.get("body"))[0]), None)
             opened = opened or open_pr(item, source)
             landed, absence_proven = (None, True) if opened else parked_landing(item, source)
         except (GitHubError, ForgeError, NoProgress, SourceUnavailable, OSError) as error:
             log(f"roadmap parking: cannot check {name} for duplicates ({type(error).__name__}); retrying later")
-            note_check(parked)
             return None
         if opened or landed:
-            kept = roadmap_parking.retire(parked, "superseded")
+            kept = retire_or_keep(parked, "superseded")
             log(f"roadmap parking: {name} is already in #{opened or landed}; kept at {kept}")
             return None
         if not absence_proven:
             log(f"roadmap parking: cannot prove {name} is unlanded; retrying later")
-            note_check(parked)
             return None
-        note_check(parked)
         try:
             matches = roadmap_parking.patch_matches(parked)
         except OSError as error:
@@ -5425,32 +5444,38 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
             kept = roadmap_parking.quarantine(parked.path, log=log)
             log(f"roadmap parking: {name} patch no longer matches its capture digest; kept at {kept}")
             return None
-        prepared = roadmap_parking.head_state(checkout)
+        try:
+            prepared = roadmap_parking.head_state(checkout)
+        except roadmap_parking.Unavailable as error:
+            log(f"roadmap parking: {name}: {error}; retrying later")
+            return None
         launched = False
+        claimed = False
         try:
             applied = roadmap_parking.apply(checkout, parked)
             if applied == "conflict":
-                log(
-                    f"roadmap parking: {name} no longer applies to main; kept at {roadmap_parking.retire(parked, 'conflict')}"
-                )
+                log(f"roadmap parking: {name} no longer applies to main; kept at {retire_or_keep(parked, 'conflict')}")
                 return None
             if applied == "integrated":
-                log(
-                    f"roadmap parking: {name} is already on main; kept at {roadmap_parking.retire(parked, 'integrated')}"
-                )
+                log(f"roadmap parking: {name} is already on main; kept at {retire_or_keep(parked, 'integrated')}")
                 return None
             if applied != "applied":
                 kept = roadmap_parking.quarantine(parked.path, log=log)
                 log(f"roadmap parking: {name} replayed with an unexpected topology; kept at {kept}")
                 return None
             try:
-                library_only = roadmap_parking.library_only_change(checkout, base)
+                replayed = roadmap_parking.replayed_paths(checkout, base)
             except (OSError, subprocess.CalledProcessError) as error:
                 log(f"roadmap parking: cannot read {name}'s replayed paths ({error}); retrying later")
                 return None
-            if not library_only:
+            expected = list(parked.record.get("changed") or [])
+            if (
+                replayed != expected
+                or not replayed
+                or any(not path.startswith(roadmap_parking.LIBRARY_PREFIX) for path in replayed)
+            ):
                 kept = roadmap_parking.quarantine(parked.path, log=log)
-                log(f"roadmap parking: {name} no longer changes only library files; kept at {kept}")
+                log(f"roadmap parking: {name} replayed a different path set than capture; kept at {kept}")
                 return None
             if base == parked.record.get("base"):
                 original_tree = roadmap_parking.object_tree(checkout, parked.record["head"])
@@ -5478,6 +5503,7 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
                 why = "held by another worker" if held == 1 else "unavailable"
                 log(f"roadmap parking: {name} passes its guard but its claim is {why}; retrying later")
                 return None
+            claimed = True
             holds = []
             for hold_area in (designated_area, focus):
                 text = avoid_list(w.gh, hold_area, respect_claims())
@@ -5492,6 +5518,8 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
             return None
         finally:
             if not launched:
+                if claimed:
+                    release_resume_claim(w)
                 try:
                     roadmap_parking.restore(checkout, prepared)
                 except roadmap_parking.Unavailable as error:
@@ -5749,35 +5777,42 @@ other contributors' claims, or the hard rules of the repo.
         if handoff is None:
             log("roadmap parking: could not prepare this round's handoff; capture disabled")
             parking = False
-    prompt = fill_prompt(
-        HERE / "prompts" / "roadmap.md",
-        ONLY=only,
-        SKIP=skip_str,
-        CORE=core,
-        CLAIMED=claimed_str,
-        AGENT=opts.agent_name,
-        FORK=fork_owner,
-        WORKERID=w.cfg.wid,
-        ROADMAP_DIR=str(refs / "roadmap" / roadmap_dir_name),
-        ROADMAP_SHA=roadmap_sha or "(unknown: run `git rev-parse HEAD` in the roadmap checkout)",
-        REPORT_ISSUE=report_issue_text(roadmap_report_label()),
-        REVIEW_DIR=str(refs / "review"),
-        RUBRICS=(str(bundle) if bundle is not None else f"{refs / 'review' / 'rubrics'} (read every .md file in it)"),
-        SOURCE_GUIDANCE=source_guidance,
-        EXTRA_ROADMAP_PROMPT=extra_guidance,
-        UMBRELLA=umbrella_text,
-        TARGET_LIST=assignment,
-        LOCAL_VERIFICATION=local_verification("ordinary", bubble),
-        QUALITY_SCOPE=quality_scope(),
-        CLAIM_LEASE=authoring_claim_lease(),
-        BIN=wrapper_bin(),
-        PARKING=parking_text(handoff, w.cfg.wid) if parking and handoff is not None else "",
-    )
-    if parked is not None:
-        # The authoring prompt above is not used: this round reverifies and submits the parked commit.
-        # Holds were read for the record's designated area and focus before the resume branch was checked out.
-        resume_claimed = getattr(parked, "holds", "none")
-        try:
+    from .activity import current_round_id
+
+    # Scope git-safe-push's publication records to this round so its pushes can be labelled.
+    push_scope = current_round_id() or os.urandom(16).hex()
+    agent_started = False
+    try:
+        if parked is None:
+            prompt = fill_prompt(
+                HERE / "prompts" / "roadmap.md",
+                ONLY=only,
+                SKIP=skip_str,
+                CORE=core,
+                CLAIMED=claimed_str,
+                AGENT=opts.agent_name,
+                FORK=fork_owner,
+                WORKERID=w.cfg.wid,
+                ROADMAP_DIR=str(refs / "roadmap" / roadmap_dir_name),
+                ROADMAP_SHA=roadmap_sha or "(unknown: run `git rev-parse HEAD` in the roadmap checkout)",
+                REPORT_ISSUE=report_issue_text(roadmap_report_label()),
+                REVIEW_DIR=str(refs / "review"),
+                RUBRICS=(
+                    str(bundle) if bundle is not None else f"{refs / 'review' / 'rubrics'} (read every .md file in it)"
+                ),
+                SOURCE_GUIDANCE=source_guidance,
+                EXTRA_ROADMAP_PROMPT=extra_guidance,
+                UMBRELLA=umbrella_text,
+                TARGET_LIST=assignment,
+                LOCAL_VERIFICATION=local_verification("ordinary", bubble),
+                QUALITY_SCOPE=quality_scope(),
+                CLAIM_LEASE=authoring_claim_lease(),
+                BIN=wrapper_bin(),
+                PARKING=parking_text(handoff, w.cfg.wid) if parking and handoff is not None else "",
+            )
+        else:
+            # Holds were read for the record's designated area and focus before the resume branch was checked out.
+            resume_claimed = getattr(parked, "holds", "none")
             prompt = fill_prompt(
                 HERE / "prompts" / "roadmap-resume.md",
                 FOCUS=parked.record["focus"],
@@ -5795,14 +5830,6 @@ other contributors' claims, or the hard rules of the repo.
                 LOCAL_VERIFICATION=local_verification("ordinary", bubble),
                 BIN=wrapper_bin(),
             )
-        except Exception:
-            restore_prepared_resume(w, parked)
-            raise
-    from .activity import current_round_id
-
-    # Scope git-safe-push's publication records to this round so its pushes can be labelled.
-    push_scope = current_round_id() or os.urandom(16).hex()
-    try:
         claim_env = {}
         # List assignments already hold a host-side claim (a goal round that fell back to an ordinary
         # round holds none); native agents use their source claim wrapper, whose GitHub namespace
@@ -5823,13 +5850,13 @@ other contributors' claims, or the hard rules of the repo.
                 roadmap_parking.mark_launch(parked)
             except Exception:
                 parked.charge_failed = True
-                restore_prepared_resume(w, parked)
                 raise
         try:
             with environment(TAUCETI_PUSH_SCOPE=push_scope, **claim_env):
                 rc = run_agent_host(
                     w.cfg.checkout, prompt, _effective_authoring_profile(opts), w.cfg.logdir, quota_cfg=w.cfg
                 )
+            agent_started = True
         except Exception as error:
             from .agents import AgentLaunchUnavailable
             from .config import AdmissionUnavailable
@@ -5839,12 +5866,16 @@ other contributors' claims, or the hard rules of the repo.
                     roadmap_parking.refund_launch(parked)
                 except Exception as refund_error:  # noqa: BLE001
                     log(f"roadmap parking: launch refund failed ({type(refund_error).__name__}: {refund_error})")
-                restore_prepared_resume(w, parked)
             raise
         rc = _agent_never_ran("roadmap", rc)
         if rc == 0 and item is not None:
             c.credit_finding = credit_findings.settle(w, item, findings / credit_findings.FILE, roadmap_sha)
         return rc
+    except Exception:
+        if parked is not None and not agent_started:
+            restore_prepared_resume(w, parked)
+            release_resume_claim(w)
+        raise
     finally:
         from .self_tested_label import scoped_publications
 

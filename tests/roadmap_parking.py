@@ -138,6 +138,7 @@ class Capture(Fixture):
         self.assertEqual(r["launches"], 0)
         self.assertEqual(parked.body.read_text(), BODY)
         self.assertIn(f"+++ b/{NEW_FILE}", parked.patch.read_text())
+        self.assertIn("feat: big cell", parked.message.read_text())
         self.assertIn("doc.verso", r["reason"])
         self.assertFalse(rp.handoff_dir(self.state).exists(), "a request is consumed once")
 
@@ -1471,6 +1472,173 @@ class Round(Fixture):
                 self.round()
         self.assertEqual(git(self.co, "symbolic-ref", "--short", "HEAD"), "main")
         self.assertEqual(git(self.co, "rev-parse", "HEAD"), before)
+
+    def test_commit_message_example_does_not_add_a_second_file(self):
+        git(self.co, "checkout", "-q", "-b", f"roadmap/big-cell-{WID}")
+        (self.co / NEW_FILE).parent.mkdir(parents=True, exist_ok=True)
+        (self.co / NEW_FILE).write_text("theorem x : True := trivial\n")
+        git(self.co, "add", "-A")
+        git(
+            self.co,
+            "commit",
+            "-qm",
+            "feat: big cell\n\nFollow-up example:\n\ndiff --git a/TauCeti/Algebra/Chevalley/Example.lean b/TauCeti/Algebra/Chevalley/Example.lean\nnew file mode 100644\n--- /dev/null\n+++ b/TauCeti/Algebra/Chevalley/Example.lean\n@@ -0,0 +1 @@\n+theorem example : True := trivial\n",
+        )
+        self.request()
+        parked, why = self.capture()
+        self.assertIsNotNone(parked, why)
+        git(self.co, "checkout", "-q", "-f", "main")
+        parked.record["area"] = "CFSGStatement"
+        parked.record["checked_at"] = 0
+        parked.save()
+        self.worker.gh = SimpleNamespace(open_prs=Mock(return_value=[]), merged_prs=Mock(return_value=[]))
+        self.worker.claims = SimpleNamespace(begin_target_work=Mock(return_value=0))
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        with patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))):
+            self.assertEqual(self.round(), 0)
+        self.assertIn("You are resuming a pull request", prompts[0])
+        self.assertTrue((self.co / NEW_FILE).is_file())
+        self.assertFalse((self.co / "TauCeti/Algebra/Chevalley/Example.lean").exists())
+
+    def test_cover_letter_config_does_not_block_replay(self):
+        git(self.co, "config", "format.coverLetter", "true")
+        parked = self.parked_for_resume("CFSGStatement")
+        self.assertEqual(rp.apply(self.co, parked), "applied")
+        self.assertTrue((self.co / NEW_FILE).is_file())
+
+    def test_missing_checked_at_is_oldest_not_quarantined(self):
+        parked = self.park()
+        parked.record.pop("checked_at")
+        parked.save()
+        due = rp.candidates(self.state, now=parked.record["created_at"] + 1)
+        self.assertEqual([p.key for p in due], [parked.key])
+        self.assertTrue(parked.path.exists())
+
+    def test_published_reason_stays_ineligible_if_the_move_failed(self):
+        parked = self.park()
+        parked.record["retired_because"] = "published"
+        parked.save()
+        self.assertEqual(rp.candidates(self.state, now=parked.record["created_at"] + rp.RECHECK_S + 1), [])
+        kept = json.loads((rp.root(self.state) / "expired" / parked.path.name / "record.json").read_text())
+        self.assertEqual(kept["retired_because"], "published")
+
+    def test_readonly_record_does_not_block_a_writable_sibling(self):
+        first = self.park()
+        git(self.co, "checkout", "-q", "-f", "main")
+        self.author(path="TauCeti/Algebra/Chevalley/Second.lean", branch=f"roadmap/second-{WID}")
+        self.request(body=BODY.replace("big-cell-multiplication", "second-target"))
+        second, why = self.capture()
+        self.assertIsNotNone(second, why)
+        git(self.co, "checkout", "-q", "-f", "main")
+        first.record["area"] = second.record["area"] = "CFSGStatement"
+        first.record["checked_at"] = 0
+        second.record["checked_at"] = 1
+        first.save()
+        second.save()
+        first.path.chmod(0o555)
+        self.addCleanup(lambda: first.path.chmod(0o755) if first.path.exists() else None)
+        self.worker.gh = SimpleNamespace(open_prs=Mock(return_value=[]), merged_prs=Mock(return_value=[]))
+        self.worker.claims = SimpleNamespace(begin_target_work=Mock(return_value=0))
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        guards = Mock(return_value=(0, "local-sources: PASS\n"))
+        with patch.object(rp, "sources_check", guards):
+            self.assertEqual(self.round(), 0)
+        self.assertEqual(guards.call_count, 1)
+        self.assertIn("You are resuming a pull request", prompts[0])
+        self.assertIn("second-target", prompts[0])
+
+    def test_transient_body_read_defers_instead_of_quarantining(self):
+        parked = self.park()
+        real = Path.read_text
+
+        def boom(self, *args, **kwargs):
+            if self.name == "body.md" and "parked" in str(self):
+                raise OSError("temporary body read")
+            return real(self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", boom):
+            self.assertEqual(rp.candidates(self.state, now=parked.record["created_at"] + rp.RECHECK_S + 1), [])
+        self.assertTrue(parked.path.exists())
+        self.assertFalse((rp.root(self.state) / "quarantine").exists())
+
+    def test_deeply_nested_record_json_is_quarantined(self):
+        parked = self.park()
+        parked.path.joinpath("record.json").write_text("[" * 12000 + "]" * 12000)
+        self.assertEqual(rp.candidates(self.state, now=parked.record["created_at"] + rp.RECHECK_S + 1), [])
+        self.assertTrue((rp.root(self.state) / "quarantine" / parked.path.name).is_dir())
+
+    def test_resume_template_failure_restores_main(self):
+        self.parked_for_resume("CFSGStatement")
+        before = git(self.co, "rev-parse", "HEAD")
+        real = Path.read_text
+
+        def boom(self, *args, **kwargs):
+            if self.name == "roadmap-resume.md":
+                raise OSError("template unreadable")
+            return real(self, *args, **kwargs)
+
+        with (
+            patch.object(Path, "read_text", boom),
+            patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))),
+        ):
+            with self.assertRaises(OSError):
+                self.round()
+        self.assertEqual(git(self.co, "symbolic-ref", "--short", "HEAD"), "main")
+        self.assertEqual(git(self.co, "rev-parse", "HEAD"), before)
+
+    def test_failed_symbolic_ref_does_not_leave_a_detached_head(self):
+        self.parked_for_resume("CFSGStatement")
+        before = git(self.co, "rev-parse", "HEAD")
+        real = rp.head_state
+
+        def boom(checkout):
+            raise rp.Unavailable("cannot read the checkout branch")
+
+        with (
+            patch.object(rp, "head_state", side_effect=boom),
+            patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))),
+        ):
+            prompts = []
+            self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+            self.assertEqual(self.round(), 0)
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn("You are resuming a pull request", prompts[0])
+        self.assertEqual(git(self.co, "symbolic-ref", "--short", "HEAD"), "main")
+        self.assertEqual(git(self.co, "rev-parse", "HEAD"), before)
+        self.assertIs(real, rp.head_state)
+
+    def test_abandoned_resume_releases_the_target_claim(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        held = {"key": None}
+
+        def begin(focus, ident):
+            held["key"] = f"author/{focus}/{ident}"
+            self.worker.claims.held = (held["key"], "repo")
+            return 0
+
+        def release():
+            held["key"] = None
+            self.worker.claims.held = None
+
+        self.worker.claims = SimpleNamespace(
+            begin_target_work=Mock(side_effect=begin),
+            stop_heartbeat=Mock(),
+            release=Mock(side_effect=release),
+            held=None,
+        )
+        with (
+            patch.object(rp, "start_branch", side_effect=rp.Unavailable("cannot create a resume branch")),
+            patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))),
+        ):
+            prompts = []
+            self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+            self.assertEqual(self.round(), 0)
+        self.assertIsNone(held["key"])
+        self.worker.claims.release.assert_called()
+        self.assertNotIn("You are resuming a pull request", prompts[0])
+        self.assertTrue(parked.path.exists())
 
 
 def installed_toolchain():
