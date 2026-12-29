@@ -897,6 +897,10 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         sv = prepared_survey
         scope = sv.roadmap_only
         global_pick, focused_round = getattr(sv, "_round_scope", (False, False))
+        # The survey already holds the scope round_scope selected. A later authoring draw may
+        # replace roadmap_only with one area; resume must still see the original scope.
+        if not hasattr(sv, "_selected_roadmap_scope"):
+            sv._selected_roadmap_scope = scope
     elif opts.only and set(opts.only) <= {"overlap-scan", "overlap-fix"}:
         from .overlaps import survey_overlaps
 
@@ -919,6 +923,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             cached_only=global_pick and github_state_enabled(),
             umbrella=getattr(w, "umbrella", None),
         )
+        sv._selected_roadmap_scope = scope
     if sv.dependency_wait:
         # Unknown global coverage is neither an empty backlog nor a failed round. Nothing is selected,
         # so no PR repair allowance is charged; the loop resumes at the circuit's retry time.
@@ -5259,8 +5264,17 @@ def authoring_claim_lease() -> int:
     return max(ROUND_TIMEOUT, CLAIM_TTL_S)
 
 
-# Roadmap READMEs assign preliminary work to another canonical roadmap with a relative link.
-_ROADMAP_README_LINK = re.compile(r"\]\(\.\./([A-Za-z0-9][A-Za-z0-9_-]*)/README\.md\)")
+# Roadmap READMEs assign preliminary work to another canonical roadmap with a relative Markdown link.
+_README_FENCE = re.compile(r"(^|\n)(?:```|~~~)[^\n]*\n.*?(?:\n(?:```|~~~)[^\n]*)", re.S)
+_README_INLINE_CODE = re.compile(r"`[^`\n]+`")
+_README_LINK = re.compile(r"\[(?:[^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_README_HREF = re.compile(r"^\.\./([A-Za-z0-9][A-Za-z0-9_-]*)/README\.md$")
+_README_PREREQ = re.compile(r"prerequisite|dependenc|depends|requires|preliminary|upstream", re.I)
+
+
+def _visible_readme(text: str) -> str:
+    """README text with fenced blocks and inline code removed, so examples are not links."""
+    return _README_INLINE_CODE.sub("", _README_FENCE.sub("\n", text))
 
 
 def core_prerequisite_areas(root: Path, core: frozenset[str]) -> frozenset[str]:
@@ -5268,17 +5282,43 @@ def core_prerequisite_areas(root: Path, core: frozenset[str]) -> frozenset[str]:
 
     Ordinary core selection draws only core areas; the prompt then lets the agent switch to a
     prerequisite those READMEs assign elsewhere, and that prerequisite need not be core. Resume
-    uses the same checkout and the same README links."""
+    uses the same checkout and the same rendered prerequisite links: code examples, comparison
+    references and fragments do not grant the exception."""
     found = set()
     for area in core:
         try:
             text = (Path(root) / area / "README.md").read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        for linked in _ROADMAP_README_LINK.findall(text):
-            if linked not in core and (Path(root) / linked).is_dir():
-                found.add(linked)
+        for paragraph in re.split(r"\n\s*\n", _visible_readme(text)):
+            if not _README_PREREQ.search(paragraph):
+                continue
+            for href in _README_LINK.findall(paragraph):
+                href = href.split("#", 1)[0].split("?", 1)[0]
+                match = _README_HREF.fullmatch(href)
+                if match and match.group(1) not in core and (Path(root) / match.group(1)).is_dir():
+                    found.add(match.group(1))
     return frozenset(found)
+
+
+def resume_agent_started() -> bool:
+    """Whether this unit's agent was admitted or launched. A Fleet refusal before that is not a launch."""
+    from .claude_api import CURRENT_CONTEXT
+    from .fleet_capacity import unit_admitted
+
+    if CURRENT_CONTEXT is not None and getattr(CURRENT_CONTEXT, "launched", False):
+        return True
+    return unit_admitted() is True
+
+
+def resume_scope(sv, only: str) -> str:
+    """The scope `round_scope` selected, not the area a later authoring draw chose."""
+    if sv is None or not hasattr(sv, "_selected_roadmap_scope"):
+        return only
+    selected = sv._selected_roadmap_scope
+    if selected is None:
+        return "auto"
+    return selected or "any"
 
 
 def automatic_resume_areas(scope: str, root: Path) -> frozenset[str] | None:
@@ -5289,6 +5329,8 @@ def automatic_resume_areas(scope: str, root: Path) -> frozenset[str] | None:
     READMEs name. `--all-roadmaps`, or a repository that marks no roadmap core, leaves every area
     of a global round eligible. Resume does not read Fleet focus again: a global round stays
     global even when a policy names another area."""
+    if scope is None:
+        scope = "auto"
     if scope not in ("", "auto", "any"):
         return frozenset({scope})
     if all_roadmaps():
@@ -5319,13 +5361,35 @@ guard finding in your own files, is yours to fix or retreat from.
 """
 
 
-def _capture_parking(w, base: str, area: str) -> None:
+def _capture_parking(w, base: str, area: str, handoff: Path) -> None:
     """Retain this round's commit if its agent asked to park it and the host's checks agree."""
     parked, why = roadmap_parking.capture(
-        w.cfg.state, w.cfg.checkout, base, wid=w.cfg.wid, area=area, repository=TAUCETI
+        w.cfg.state, w.cfg.checkout, base, wid=w.cfg.wid, area=area, repository=TAUCETI, handoff=handoff
     )
     if why != "no parking request":
         log(f"roadmap parking: {why}" if parked is not None else f"roadmap parking: not parked: {why}")
+
+
+def parked_landing(item: TargetItem, source) -> tuple[int | None, bool]:
+    """The merged pull request that completed `item`, and whether absence is proven.
+
+    `landed_pr` answers whether a completion was found. A truncated merged listing cannot prove
+    absence, so parking defers unless the listing (or a further search) is complete. A merged
+    partial marker does not complete the target, matching target-list semantics."""
+    from .targets import _item_search
+
+    found = landed_pr(item, source)
+    if found is not None:
+        return found, True
+    search = _item_search(item)
+    merged = source.merged_prs(search, limit=30)
+    if getattr(merged, "complete", True):
+        return None, True
+    beyond = getattr(source, "merged_beyond_listing", None)
+    if beyond is None:
+        return None, False
+    extra = beyond(search, limit=30)
+    return None, bool(getattr(extra, "complete", len(list(extra)) < 30))
 
 
 def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, base: str, allowed_areas=None):
@@ -5347,9 +5411,9 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
     for parked in roadmap_parking.candidates(w.cfg.state, log=log):
         focus, ident = parked.key
         name = f"{focus}/{ident}"
-        if parked.record.get("repository") != TAUCETI or focus in skip:
-            continue
         designated_area = parked.record.get("area")
+        if parked.record.get("repository") != TAUCETI or focus in skip or designated_area in skip:
+            continue
         if allowed_areas is not None:
             if designated_area not in allowed_areas:
                 continue
@@ -5363,21 +5427,30 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
                 return None
             opened = next((d.get("number") for d in rows if parked.key in marker_keys(d.get("body"))[0]), None)
             opened = opened or open_pr(item, source)
-            landed = None if opened else landed_pr(item, source)
+            landed, absence_proven = (None, True) if opened else parked_landing(item, source)
         except (GitHubError, ForgeError, NoProgress, SourceUnavailable, OSError) as error:
             log(f"roadmap parking: cannot check {name} for duplicates ({type(error).__name__}); retrying later")
             return None
         if opened or landed:
             kept = roadmap_parking.retire(parked, "superseded")
             log(f"roadmap parking: {name} is already in #{opened or landed}; kept at {kept}")
-            continue
+            return None
+        if not absence_proven:
+            log(f"roadmap parking: cannot prove {name} is unlanded; retrying later")
+            return None
         roadmap_parking.mark_checked(parked)
         prepared = roadmap_parking.head_state(checkout)
         launched = False
         try:
-            if not roadmap_parking.apply(checkout, parked):
+            applied = roadmap_parking.apply(checkout, parked)
+            if applied == "conflict":
                 log(
                     f"roadmap parking: {name} no longer applies to main; kept at {roadmap_parking.retire(parked, 'conflict')}"
+                )
+                return None
+            if applied != "applied":
+                log(
+                    f"roadmap parking: {name} is already on main; kept at {roadmap_parking.retire(parked, 'integrated')}"
                 )
                 return None
             rc, _output = roadmap_parking.sources_check(checkout, base)
@@ -5385,7 +5458,16 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
                 log(f"roadmap parking: {name} is still blocked by the sources guard (exit {rc}); rechecking later")
                 return None
             claims = getattr(w, "claims", None)
-            held = claims.begin_target_work(focus, ident) if claims is not None else 2
+            try:
+                held = claims.begin_target_work(focus, ident) if claims is not None else 2
+            except GitHubUnavailable:
+                raise
+            except (Die, GitHubError, ForgeError, NoProgress, SourceUnavailable, OSError) as error:
+                log(
+                    f"roadmap parking: {name} passes its guard but its claim is unavailable "
+                    f"({type(error).__name__}); retrying later"
+                )
+                return None
             if held != 0:
                 why = "held by another worker" if held == 1 else "unavailable"
                 log(f"roadmap parking: {name} passes its guard but its claim is {why}; retrying later")
@@ -5410,7 +5492,7 @@ def resume_parked_roadmap(w, skip: list[str], area: str, unrestricted: bool, bas
 def do_roadmap(w, sv, c, opts, bubble) -> int:
     os.environ["TAUCETI_VERIFY_POLICY"] = "ordinary"
     only = c.reason or "any"
-    designated = only  # before an `auto` pick or a target list narrows it
+    designated = resume_scope(sv, only)  # the round's selected scope, before an authoring draw
     skip = roadmap_skip()
     assignment = ""
     targets_path = roadmap_targets()
@@ -5647,7 +5729,14 @@ other contributors' claims, or the hard rules of the repo.
             allowed_areas = automatic_resume_areas(designated, refs / "roadmap" / roadmap_dir_name)
             unrestricted = allowed_areas is None
         parked = resume_parked_roadmap(w, effective_skip, only, unrestricted, base, allowed_areas)
-    handoff = roadmap_parking.reset_handoff(w.cfg.state)
+    handoff = None
+    if parking and parked is None:
+        from .activity import current_round_id
+
+        handoff = roadmap_parking.prepare_handoff(w.cfg.state, current_round_id() or uuid.uuid4().hex)
+        if handoff is None:
+            log("roadmap parking: could not prepare this round's handoff; capture disabled")
+            parking = False
     prompt = fill_prompt(
         HERE / "prompts" / "roadmap.md",
         ONLY=only,
@@ -5670,7 +5759,7 @@ other contributors' claims, or the hard rules of the repo.
         QUALITY_SCOPE=quality_scope(),
         CLAIM_LEASE=authoring_claim_lease(),
         BIN=wrapper_bin(),
-        PARKING=parking_text(handoff, w.cfg.wid) if parking else "",
+        PARKING=parking_text(handoff, w.cfg.wid) if parking and handoff is not None else "",
     )
     if parked is not None:
         # The authoring prompt above is not used: this round reverifies and submits the parked commit.
@@ -5719,10 +5808,15 @@ other contributors' claims, or the hard rules of the repo.
             claim_env["CLAIM_REPO"] = namespace
         if parked is not None:
             roadmap_parking.mark_launch(parked)
-        with environment(TAUCETI_PUSH_SCOPE=push_scope, **claim_env):
-            rc = run_agent_host(
-                w.cfg.checkout, prompt, _effective_authoring_profile(opts), w.cfg.logdir, quota_cfg=w.cfg
-            )
+        try:
+            with environment(TAUCETI_PUSH_SCOPE=push_scope, **claim_env):
+                rc = run_agent_host(
+                    w.cfg.checkout, prompt, _effective_authoring_profile(opts), w.cfg.logdir, quota_cfg=w.cfg
+                )
+        except Exception:
+            if parked is not None and not resume_agent_started():
+                roadmap_parking.refund_launch(parked)
+            raise
         rc = _agent_never_ran("roadmap", rc)
         if rc == 0 and item is not None:
             c.credit_finding = credit_findings.settle(w, item, findings / credit_findings.FILE, roadmap_sha)
@@ -5739,7 +5833,7 @@ other contributors' claims, or the hard rules of the repo.
         try:
             if parked is not None:
                 roadmap_parking.settle(parked, published, log=log)
-            elif parking and not published:
-                _capture_parking(w, base, only)
+            elif parking and handoff is not None and not published:
+                _capture_parking(w, base, only, handoff)
         except Exception as error:  # noqa: BLE001
             log(f"roadmap parking: bookkeeping failed ({type(error).__name__}: {error})")
