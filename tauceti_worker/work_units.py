@@ -5281,20 +5281,22 @@ def core_prerequisite_areas(root: Path, core: frozenset[str]) -> frozenset[str]:
     return frozenset(found)
 
 
-def automatic_resume_areas(w, root: Path) -> frozenset[str] | None:
-    """Designated areas an automatic round may resume, or None when any area is allowed.
+def automatic_resume_areas(scope: str, root: Path) -> frozenset[str] | None:
+    """Designated areas this round may resume, from the scope `round_scope` already selected.
 
-    Matches ordinary core selection: `--all-roadmaps`, or a repository that marks no roadmap core,
-    leaves every area eligible. Otherwise the current core areas stay resumable, and so do the
-    non-core roadmaps those core READMEs link as prerequisites. A fleet focus names its own areas."""
+    A focused or pinned round has a concrete area and resumes only that area. A global round
+    (`""`, `auto` or `any`) keeps to the current core areas and the non-core prerequisites their
+    READMEs name. `--all-roadmaps`, or a repository that marks no roadmap core, leaves every area
+    of a global round eligible. Resume does not read Fleet focus again: a global round stays
+    global even when a policy names another area."""
+    if scope not in ("", "auto", "any"):
+        return frozenset({scope})
     if all_roadmaps():
         return None
     core = core_areas(root)
     if not core:
         return None
-    from .fleet_capacity import roadmap_focus
-
-    return frozenset(core | core_prerequisite_areas(root, core) | set(roadmap_focus(w.cfg.wid)))
+    return frozenset(core | core_prerequisite_areas(root, core))
 
 
 def parking_text(handoff: Path, wid: str) -> str:
@@ -5635,13 +5637,14 @@ other contributors' claims, or the hard rules of the repo.
         # As in the prompt above, an explicitly selected area wins over the same area in --roadmap-skip.
         # A goal whose lists are unavailable falls back to one of the goal's areas. That round is
         # pinned to the fallback area; the original auto/any selection must not resume parked work
-        # from outside the goal. An automatic round without a goal still keeps to the current core
-        # selection, including non-core prerequisites those core READMEs name, unless --all-roadmaps.
+        # from outside the goal. Resume uses the scope already selected for the round: a focused
+        # round has a concrete area, and a global round keeps to the current core selection,
+        # including non-core prerequisites those core READMEs name, unless --all-roadmaps.
         effective_skip = [a for a in skip if a != only]
         unrestricted = designated in ("any", "auto", "") and goal_name is None
         allowed_areas = None
         if unrestricted:
-            allowed_areas = automatic_resume_areas(w, refs / "roadmap" / roadmap_dir_name)
+            allowed_areas = automatic_resume_areas(designated, refs / "roadmap" / roadmap_dir_name)
             unrestricted = allowed_areas is None
         parked = resume_parked_roadmap(w, effective_skip, only, unrestricted, base, allowed_areas)
     handoff = roadmap_parking.reset_handoff(w.cfg.state)

@@ -28,6 +28,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -724,6 +725,64 @@ class Round(Fixture):
         prompt, guard = self.auto_goal_round()
         guard.assert_called_once()
         self.assertIn("You are resuming a pull request", prompt)
+
+    def test_global_round_does_not_resume_a_fleet_focus_area_outside_core(self):
+        # Explicitly empty TAUCETI_ROADMAP_ONLY leaves the round unfocused even when a Fleet
+        # policy names non-core CFSGStatement. Resume must use that selected scope, not add B.
+        parked = self.parked_for_resume("CFSGStatement")
+        self.core_checkout()
+        policy = self.root / "fleet-policy.json"
+        policy.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "expires_at": time.time() + 20,
+                    "workers": [WID],
+                    "roadmap_focus": {"workers": [WID], "areas": ["CFSGStatement"]},
+                }
+            )
+        )
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        guard = Mock(return_value=(0, "local-sources: PASS\n"))
+        with (
+            patch.dict(
+                os.environ,
+                {"TAUCETI_ROADMAP_ONLY": "", "TAUCETI_FLEET_ADMISSION_FILE": str(policy)},
+            ),
+            patch.object(rp, "sources_check", guard),
+        ):
+            scope, global_pick, focused = work.round_scope(
+                self.worker, SimpleNamespace(only=[], prs=(), source=None), True
+            )
+            self.assertEqual((scope, global_pick, focused), ("", True, False))
+            self.assertEqual(
+                work.automatic_resume_areas(scope or "any", self.state / "refs" / "roadmap" / "TauCetiRoadmap"),
+                frozenset({"MeasureTheory"}),
+            )
+            self.assertEqual(
+                work.do_roadmap(self.worker, None, Candidate(0, "", scope), self.opts, bubble=False),
+                0,
+            )
+        guard.assert_not_called()
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn("You are resuming a pull request", prompts[0])
+        self.assertTrue(parked.path.exists())
+        self.assertEqual(json.loads((parked.path / "record.json").read_text())["checked_at"], 0)
+
+    def test_focused_round_resumes_only_its_concrete_area(self):
+        self.parked_for_resume("CFSGStatement")
+        self.core_checkout()
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        guard = Mock(return_value=(0, "local-sources: PASS\n"))
+        with patch.object(rp, "sources_check", guard):
+            self.assertEqual(
+                work.do_roadmap(self.worker, None, Candidate(0, "", "CFSGStatement"), self.opts, bubble=False),
+                0,
+            )
+        guard.assert_called_once()
+        self.assertIn("You are resuming a pull request", prompts[0])
 
 
 def installed_toolchain():

@@ -37,10 +37,12 @@ It then stores `change.patch`, `body.md` and `record.json` under
 
 At the start of an eligible round, before authoring, the worker takes at most one record due for a
 recheck (hourly) whose designated area matches the round (any area when the round is unrestricted).
-A goal fallback is restricted to the area it drew. An automatic round without a goal keeps to the
-current core selection: it resumes a parked record whose designated area is core, or a non-core
-area whose README a current core roadmap links as a prerequisite, the same README links the
-ordinary prompt uses when it lets an agent switch to a prerequisite that need not be core.
+A goal fallback is restricted to the area it drew. Resume uses the scope already selected for the
+round. A focused round has a concrete area and resumes only that area. A global round without a
+goal keeps to the current core selection: it resumes a parked record whose designated area is
+core, or a non-core area whose README a current core roadmap links as a prerequisite, the same
+README links the ordinary prompt uses when it lets an agent switch to a prerequisite that need
+not be core. A global round does not gain a further Fleet exception at resume time.
 `--all-roadmaps`, or a repository that marks no roadmap core, leaves every area eligible.
 Without launching an agent it checks that no open or merged pull request carries the marker, applies
 the patch detached on the prepared base, reruns `sources`, and takes the authoring claim. If any
