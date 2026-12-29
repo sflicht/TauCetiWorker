@@ -15,8 +15,8 @@ Pins tauceti_worker/roadmap_parking.py and its use in work_units.do_roadmap:
   5. do_roadmap launches the resume prompt for an eligible record, offers parking in ordinary
      host rounds, and captures a request after a round that published nothing. A goal whose lists
      are unavailable falls back to one of the goal's areas and does not resume parked work from
-     another area. An automatic round resumes only the current core areas and the non-core
-     prerequisites those core READMEs name, unless --all-roadmaps.
+     another area. An automatic round resumes only records whose designated area and focus are
+     current core areas, unless --all-roadmaps. Empty or any rounds do not park.
 """
 
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
@@ -222,44 +222,43 @@ class Capture(Fixture):
         self.request(body=BODY + MARKER.replace("}-->", ',"partial":true}-->'))
         self.refused("found 2")
 
-    def test_any_round_records_the_concrete_area_the_agent_chose(self):
+    def test_any_round_does_not_park(self):
         self.author()
-        self.request()
-        parked, why = rp.capture(
-            self.state, self.co, self.base, wid=WID, area="any", repository=TAUCETI, runner=guard(GUARD_FILE)
-        )
-        self.assertIsNotNone(parked, why)
-        self.assertEqual(parked.record["area"], "ChevalleyGroups")
-        self.assertNotEqual(parked.record["area"], "any")
-
-    def test_any_round_records_the_consumer_after_an_upstream_switch(self):
-        self.author()
-        self.request(body=BODY + "Consumer roadmap: CFSGStatement\n")
-        parked, why = rp.capture(
-            self.state, self.co, self.base, wid=WID, area="any", repository=TAUCETI, runner=guard(GUARD_FILE)
-        )
-        self.assertIsNotNone(parked, why)
-        self.assertEqual(parked.record["area"], "CFSGStatement")
-        self.assertEqual(parked.record["focus"], "ChevalleyGroups")
-
-    def test_wildcard_designation_is_never_stored(self):
-        self.author()
-        self.request(body="This PR has a marker but names no roadmap.\n" + MARKER + "\n")
-        parked, why = rp.capture(
-            self.state, self.co, self.base, wid=WID, area="any", repository=TAUCETI, runner=guard(GUARD_FILE)
-        )
-        # The marker focus is a concrete roadmap, so that is the designation.
-        self.assertIsNotNone(parked, why)
-        self.assertEqual(parked.record["area"], "ChevalleyGroups")
-        git(self.co, "checkout", "-q", "-f", "main")
-        git(self.co, "branch", "-D", f"roadmap/big-cell-{WID}")
-        self.author()
-        self.request(body='<!--tauceti-target:v1 {"focus":"any","id":"big-cell-multiplication"}-->\n')
+        self.request(body=BODY + "Consumer roadmap: MeasureTheory\n")
         parked, why = rp.capture(
             self.state, self.co, self.base, wid=WID, area="any", repository=TAUCETI, runner=guard(GUARD_FILE)
         )
         self.assertIsNone(parked)
-        self.assertIn("concrete designated roadmap", why)
+        self.assertIn("concrete roadmap this round pinned or drew", why)
+        self.assertFalse((rp.root(self.state) / "parked").exists() and any((rp.root(self.state) / "parked").iterdir()))
+
+    def test_body_examples_cannot_change_the_host_area(self):
+        self.author()
+        self.request(body=BODY + "<!-- Consumer roadmap: MeasureTheory -->\nRoadmap: MeasureTheory\n")
+        parked, why = self.capture()
+        self.assertIsNotNone(parked, why)
+        self.assertEqual(parked.record["area"], "CFSGStatement")
+
+    def test_dotted_and_wildcard_target_ids_are_kept(self):
+        self.author()
+        self.request(body=BODY.replace("big-cell-multiplication", "foo.bar"))
+        parked, why = self.capture()
+        self.assertIsNotNone(parked, why)
+        self.assertEqual(parked.record["id"], "foo.bar")
+        self.assertEqual(
+            [p.key for p in rp.candidates(self.state, now=parked.record["created_at"] + rp.RECHECK_S + 1)], [parked.key]
+        )
+
+    def test_crlf_source_bytes_survive_the_stored_patch(self):
+        payload = "module\r\n\r\n"
+        self.author(text=payload)
+        self.request()
+        parked, why = self.capture()
+        self.assertIsNotNone(parked, why)
+        self.assertIn(b"\r\n", parked.patch.read_bytes())
+        git(self.co, "checkout", "-q", "-f", "main")
+        self.assertEqual(rp.apply(self.co, parked), "applied")
+        self.assertEqual((self.co / NEW_FILE).read_bytes(), payload.encode())
 
 
 class Lifecycle(Fixture):
@@ -298,6 +297,47 @@ class Lifecycle(Fixture):
         parked.body.unlink()
         self.assertEqual(rp.candidates(self.state, now=parked.record["created_at"] + rp.RECHECK_S + 1), [])
         self.assertTrue((rp.root(self.state) / "quarantine" / parked.path.name / "change.patch").is_file())
+
+    def test_stray_directories_are_ignored_not_quarantined(self):
+        parked = self.park()
+        stray = rp.root(self.state) / "parked" / "notes"
+        stray.mkdir()
+        (stray / "readme.txt").write_text("not a record\n")
+        due = rp.candidates(self.state, now=parked.record["created_at"] + rp.RECHECK_S + 1)
+        self.assertEqual([p.key for p in due], [parked.key])
+        self.assertTrue(stray.is_dir())
+        self.assertFalse((rp.root(self.state) / "quarantine").exists())
+
+    def test_damaged_prompt_fields_and_bodies_are_quarantined(self):
+        def fresh():
+            git(self.co, "checkout", "-q", "-f", "main")
+            subprocess.run(
+                ["git", "-C", str(self.co), "branch", "-D", f"roadmap/big-cell-{WID}"],
+                capture_output=True,
+                env={**os.environ, **GIT_ENV},
+            )
+            return self.park()
+
+        parked = fresh()
+        parked.record.pop("blocked_by")
+        parked.save()
+        self.assertEqual(rp.candidates(self.state, now=parked.record["created_at"] + rp.RECHECK_S + 1), [])
+        self.assertTrue((rp.root(self.state) / "quarantine" / parked.path.name).is_dir())
+
+        parked = fresh()
+        parked.body.write_text("")
+        self.assertEqual(rp.candidates(self.state, now=parked.record["created_at"] + rp.RECHECK_S + 1), [])
+
+        parked = fresh()
+        parked.body.write_text(
+            BODY.replace("ChevalleyGroups", "MeasureTheory").replace("big-cell-multiplication", "other")
+        )
+        self.assertEqual(rp.candidates(self.state, now=parked.record["created_at"] + rp.RECHECK_S + 1), [])
+
+        parked = fresh()
+        parked.record["checked_at"] = 10**400
+        parked.save()
+        self.assertEqual(rp.candidates(self.state, now=time.time()), [])
 
     def test_settle_published_keeps_the_record_out_of_rotation(self):
         parked = self.park()
@@ -473,7 +513,41 @@ class Resume(Fixture):
         self.assertIsNone(parked)
         check.assert_not_called()
         self.assertTrue(self.parked.path.exists())
-        self.assertEqual(json.loads((self.parked.path / "record.json").read_text())["checked_at"], 0)
+        self.assertGreater(json.loads((self.parked.path / "record.json").read_text())["checked_at"], 0)
+        self.assertEqual(self.gh.merged_prs.call_count, 1)
+
+    def test_one_merged_listing_is_used_for_the_marker_and_coverage(self):
+        incomplete = MergedPRs(
+            [{"number": n, "body": "", "state": "MERGED", "baseRefName": "main"} for n in range(1, 31)],
+            complete=False,
+        )
+        complete = MergedPRs(
+            [{"number": 31, "body": MARKER, "state": "MERGED", "baseRefName": "main"}],
+            complete=True,
+        )
+        self.gh.merged_prs.side_effect = [incomplete, complete]
+        parked, check = self.resume()
+        self.assertIsNone(parked)
+        check.assert_not_called()
+        self.assertEqual(self.gh.merged_prs.call_count, 1)
+        self.assertTrue(self.parked.path.exists())
+
+    def test_unexpected_replay_topology_is_quarantined(self):
+        patch = self.parked.patch.read_text()
+        git(self.co, "checkout", "-q", "-f", "main")
+        second = self.co / "TauCeti/Algebra/Chevalley/Second.lean"
+        second.parent.mkdir(parents=True, exist_ok=True)
+        second.write_text("theorem y : True := trivial\n")
+        git(self.co, "checkout", "-q", "-b", f"roadmap/second-{WID}")
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "second")
+        self.parked.patch.write_text(patch + git(self.co, "format-patch", "-1", "--stdout"))
+        git(self.co, "checkout", "-q", "-f", "main")
+        parked, check = self.resume()
+        self.assertIsNone(parked)
+        check.assert_not_called()
+        self.on_main()
+        self.assertTrue((rp.root(self.state) / "quarantine" / self.parked.path.name).is_dir())
 
     def test_claim_namespace_lookup_failure_keeps_the_record(self):
         self.claims.begin_target_work.side_effect = GitHubError("offline")
@@ -824,20 +898,18 @@ class Round(Fixture):
         self.assertIn("Start with `MeasureTheory`", prompt)
         self.assertTrue(parked.path.exists())
 
-    def core_checkout(self, *, prerequisite=False):
-        """Only MeasureTheory is core. CFSGStatement is non-core, and optionally a linked prerequisite."""
+    def core_checkout(self, *, extra_core=()):
+        """Only MeasureTheory is core, plus any `extra_core` areas. CFSGStatement stays non-core."""
         root = self.state / "refs" / "roadmap" / "TauCetiRoadmap"
-        for area, core in (("MeasureTheory", True), ("CFSGStatement", False), ("ChevalleyGroups", False)):
+        core_areas = {"MeasureTheory", *extra_core}
+        for area in ("MeasureTheory", "CFSGStatement", "ChevalleyGroups"):
             (root / area).mkdir(parents=True, exist_ok=True)
-            (root / area / "metadata.toml").write_text("core = true\n" if core else 'topic = "math.GR"\n')
-        readme = "# MeasureTheory\n"
-        if prerequisite:
-            readme += "This roadmap takes [CFSGStatement](../CFSGStatement/README.md) as a prerequisite.\n"
-        (root / "MeasureTheory" / "README.md").write_text(readme)
-        (root / "CFSGStatement" / "README.md").write_text("# CFSGStatement\n")
+            (root / area / "metadata.toml").write_text("core = true\n" if area in core_areas else 'topic = "math.GR"\n')
+            (root / area / "README.md").write_text(f"# {area}\n")
+        core = frozenset(core_areas)
         for context in (
             patch.object(work, "roadmap_areas", return_value=["MeasureTheory", "CFSGStatement", "ChevalleyGroups"]),
-            patch.object(work, "roadmap_core_areas", return_value=frozenset({"MeasureTheory"})),
+            patch.object(work, "roadmap_core_areas", return_value=core),
             patch.object(work, "random_roadmap_area", return_value="MeasureTheory"),
         ):
             context.start()
@@ -863,12 +935,32 @@ class Round(Fixture):
         guard.assert_called_once()
         self.assertIn("You are resuming a pull request", prompt)
 
-    def test_automatic_round_resumes_a_non_core_prerequisite_of_a_core_roadmap(self):
-        self.parked_for_resume("CFSGStatement")
-        self.core_checkout(prerequisite=True)
+    def test_automatic_round_does_not_resume_a_linked_non_core_prerequisite(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        self.core_checkout()
+        readme = self.state / "refs" / "roadmap" / "TauCetiRoadmap" / "MeasureTheory" / "README.md"
+        readme.write_text(
+            "# MeasureTheory\n\nThis roadmap takes [CFSGStatement](../CFSGStatement/README.md) as a prerequisite.\n"
+        )
+        prompt, guard = self.auto_goal_round()
+        guard.assert_not_called()
+        self.assertNotIn("You are resuming a pull request", prompt)
+        self.assertTrue(parked.path.exists())
+
+    def test_automatic_round_resumes_only_when_area_and_focus_are_core(self):
+        self.parked_for_resume("MeasureTheory")
+        self.core_checkout(extra_core=("ChevalleyGroups",))
         prompt, guard = self.auto_goal_round()
         guard.assert_called_once()
         self.assertIn("You are resuming a pull request", prompt)
+
+    def test_automatic_round_does_not_resume_a_core_area_with_a_non_core_focus(self):
+        parked = self.parked_for_resume("MeasureTheory")
+        self.core_checkout()
+        prompt, guard = self.auto_goal_round()
+        guard.assert_not_called()
+        self.assertNotIn("You are resuming a pull request", prompt)
+        self.assertTrue(parked.path.exists())
 
     def test_global_round_does_not_resume_a_fleet_focus_area_outside_core(self):
         # Explicitly empty TAUCETI_ROADMAP_ONLY leaves the round unfocused even when a Fleet
@@ -930,9 +1022,9 @@ class Round(Fixture):
 
     def test_default_round_keeps_global_resume_after_the_authoring_draw(self):
         # run_round draws MeasureTheory for authoring, but the selected scope is still global.
-        # A linked non-core prerequisite must remain resumable.
-        self.parked_for_resume("CFSGStatement")
-        self.core_checkout(prerequisite=True)
+        # A non-core parked area must not resume just because the draw picked MeasureTheory.
+        parked = self.parked_for_resume("CFSGStatement")
+        self.core_checkout()
         from tauceti_worker.survey import Survey
 
         prompts = []
@@ -964,14 +1056,19 @@ class Round(Fixture):
             self.assertEqual(work.run_round(self.worker, opts), 0)
         self.assertIsNone(survey._selected_roadmap_scope)
         self.assertEqual(survey.roadmap_only, "MeasureTheory")
-        guard.assert_called_once()
+        guard.assert_not_called()
         self.assertEqual(len(prompts), 1)
-        self.assertIn("You are resuming a pull request", prompts[0])
+        self.assertNotIn("You are resuming a pull request", prompts[0])
+        self.assertTrue(parked.path.exists())
 
-    def test_empty_round_parks_the_concrete_area_and_can_resume_it(self):
+    def test_empty_round_does_not_park(self):
+        prompts = []
+
         def agent(checkout, prompt, *a, **kw):
+            prompts.append(prompt)
             self.author()
-            self.handoff_body(prompt).write_text(BODY)
+            if "## If a worker-side source guard blocks a finished commit" in prompt:
+                self.handoff_body(prompt).write_text(BODY)
             return 0
 
         self.launch.side_effect = agent
@@ -980,27 +1077,10 @@ class Round(Fixture):
                 work.do_roadmap(self.worker, None, Candidate(0, "", "any"), self.opts, bubble=False),
                 0,
             )
-        parked = list((rp.root(self.state) / "parked").iterdir())
-        self.assertEqual(len(parked), 1)
-        record = json.loads((parked[0] / "record.json").read_text())
-        self.assertEqual(record["area"], "ChevalleyGroups")
-        git(self.co, "checkout", "-q", "-f", "main")
-        record["checked_at"] = 0
-        (parked[0] / "record.json").write_text(json.dumps(record))
-        self.worker.gh = SimpleNamespace(open_prs=Mock(return_value=[]), merged_prs=Mock(return_value=[]))
-        self.worker.claims = SimpleNamespace(begin_target_work=Mock(return_value=0))
-        self.core_checkout()
-        prompts = []
-        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
-        with (
-            patch.dict(os.environ, {"TAUCETI_ROADMAP_ONLY": "", "TAUCETI_ALL_ROADMAPS": "1"}),
-            patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))),
-        ):
-            self.assertEqual(
-                work.do_roadmap(self.worker, None, Candidate(0, "", "any"), self.opts, bubble=False),
-                0,
-            )
-        self.assertIn("You are resuming a pull request", prompts[0])
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn("## If a worker-side source guard blocks a finished commit", prompts[0])
+        parked = rp.root(self.state) / "parked"
+        self.assertFalse(parked.exists() and any(parked.iterdir()))
 
     def test_skipped_consumer_is_not_resumed_through_its_prerequisite(self):
         parked = self.parked_for_resume("CFSGStatement")
@@ -1009,49 +1089,29 @@ class Round(Fixture):
         self.assertNotIn("You are resuming a pull request", prompt)
         self.assertTrue(parked.path.exists())
 
-    def test_core_prerequisite_parser_ignores_code_and_keeps_anchored_links(self):
-        root = self.state / "refs" / "roadmap" / "TauCetiRoadmap"
-        self.core_checkout()
-        (root / "MeasureTheory" / "README.md").write_text(
-            "# MeasureTheory\n\nExample: `[CFSGStatement](../CFSGStatement/README.md)` is not a dependency.\n"
-        )
-        self.assertEqual(work.core_prerequisite_areas(root, frozenset({"MeasureTheory"})), frozenset())
-        (root / "MeasureTheory" / "README.md").write_text(
-            "# MeasureTheory\n\n```\n[CFSGStatement](../CFSGStatement/README.md)\n```\n"
-        )
-        self.assertEqual(work.core_prerequisite_areas(root, frozenset({"MeasureTheory"})), frozenset())
-        (root / "MeasureTheory" / "README.md").write_text(
-            "# MeasureTheory\n\nSee [CFSGStatement](../CFSGStatement/README.md) for comparison only.\n"
-        )
-        self.assertEqual(work.core_prerequisite_areas(root, frozenset({"MeasureTheory"})), frozenset())
-        (root / "MeasureTheory" / "README.md").write_text(
-            "# MeasureTheory\n\nThis roadmap takes [CFSGStatement](../CFSGStatement/README.md#lemma) as a prerequisite.\n"
-        )
-        self.assertEqual(
-            work.core_prerequisite_areas(root, frozenset({"MeasureTheory"})),
-            frozenset({"CFSGStatement"}),
-        )
-
-    def test_code_example_does_not_let_a_global_round_resume_a_non_core_area(self):
+    def test_resume_prompt_reads_holds_for_the_designated_area_and_focus(self):
         parked = self.parked_for_resume("CFSGStatement")
-        self.core_checkout()
-        readme = self.state / "refs" / "roadmap" / "TauCetiRoadmap" / "MeasureTheory" / "README.md"
-        readme.write_text("# MeasureTheory\n\nExample: `[CFSGStatement](../CFSGStatement/README.md)`.\n")
-        prompt, guard = self.auto_goal_round()
-        guard.assert_not_called()
-        self.assertNotIn("You are resuming a pull request", prompt)
-        self.assertTrue(parked.path.exists())
+        seen = []
 
-    def test_anchored_prerequisite_link_still_resumes(self):
-        self.parked_for_resume("CFSGStatement")
-        self.core_checkout(prerequisite=True)
-        readme = self.state / "refs" / "roadmap" / "TauCetiRoadmap" / "MeasureTheory" / "README.md"
-        readme.write_text(
-            "# MeasureTheory\n\nThis roadmap takes [CFSGStatement](../CFSGStatement/README.md#lemma) as a prerequisite.\n"
-        )
-        prompt, guard = self.auto_goal_round()
-        guard.assert_called_once()
-        self.assertIn("You are resuming a pull request", prompt)
+        def holds(gh, area, respect):
+            seen.append(area)
+            return f"HOLD: {area}"
+
+        holds_patch = patch.object(work, "avoid_list", side_effect=holds)
+        holds_patch.start()
+        self.addCleanup(holds_patch.stop)
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        with patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))):
+            self.assertEqual(
+                work.do_roadmap(self.worker, None, Candidate(0, "", "CFSGStatement"), self.opts, bubble=False),
+                0,
+            )
+        self.assertIn("CFSGStatement", seen)
+        self.assertIn("ChevalleyGroups", seen)
+        self.assertIn("HOLD: CFSGStatement", prompts[0])
+        self.assertIn("HOLD: ChevalleyGroups", prompts[0])
+        self.assertTrue((rp.root(self.state) / "expired" / parked.path.name).exists() or parked.path.exists())
 
     def test_fleet_refusal_before_launch_does_not_count_as_an_attempt(self):
         parked = self.parked_for_resume("CFSGStatement")
@@ -1116,6 +1176,90 @@ class Round(Fixture):
             self.assertEqual(self.round(), 0)
         self.assertEqual(len(prompts), 1)
         self.assertNotIn("## If a worker-side source guard blocks", prompts[0])
+
+    def test_empty_handoff_is_removed_after_a_round_with_no_request(self):
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: 0
+        self.assertEqual(self.round(), 0)
+        handoff = rp.handoff_dir(self.state)
+        self.assertFalse(handoff.exists() and any(handoff.iterdir()))
+
+    def test_unreadable_parked_directory_does_not_stop_fresh_authoring(self):
+        parked_dir = rp.root(self.state) / "parked"
+        parked_dir.mkdir(parents=True)
+        parked_dir.chmod(0)
+        self.addCleanup(lambda: parked_dir.chmod(0o755) if parked_dir.exists() else None)
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        self.assertEqual(self.round(), 0)
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn("You are resuming a pull request", prompts[0])
+
+    def test_launch_failure_before_the_process_starts_refunds_the_attempt(self):
+        from tauceti_worker.agents import AgentLaunchUnavailable
+
+        parked = self.parked_for_resume("CFSGStatement")
+        self.launch.side_effect = AgentLaunchUnavailable("spawn failed")
+        with patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))):
+            for _ in range(2):
+                parked.record["checked_at"] = 0
+                parked.save()
+                git(self.co, "checkout", "-q", "-f", "main")
+                with self.assertRaises(AgentLaunchUnavailable):
+                    self.round()
+        self.assertEqual(json.loads((parked.path / "record.json").read_text())["launches"], 0)
+        self.assertEqual(parked.path.parent.name, "parked")
+
+    def test_returned_admission_refusal_refunds_the_attempt(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        self.launch.return_value = 1
+        with (
+            patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))),
+            patch.object(work, "_agent_never_ran", side_effect=AdmissionUnavailable("api denied")),
+        ):
+            for _ in range(2):
+                parked.record["checked_at"] = 0
+                parked.save()
+                git(self.co, "checkout", "-q", "-f", "main")
+                with self.assertRaises(AdmissionUnavailable):
+                    self.round()
+        self.assertEqual(json.loads((parked.path / "record.json").read_text())["launches"], 0)
+
+    def test_refund_save_failure_keeps_the_original_exception(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        self.launch.side_effect = AdmissionUnavailable("CI priority")
+        with (
+            patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))),
+            patch.object(rp, "refund_launch", side_effect=OSError("disk full")),
+        ):
+            with self.assertRaises(AdmissionUnavailable):
+                self.round()
+        self.assertTrue(parked.path.exists())
+
+    def test_inconclusive_record_rotates_so_the_next_record_can_resume(self):
+        first = self.parked_for_resume("CFSGStatement")
+        git(self.co, "checkout", "-q", "-f", "main")
+        self.author(branch=f"roadmap/second-{WID}")
+        self.request(body=BODY.replace("big-cell-multiplication", "second-target"))
+        second, why = self.capture()
+        self.assertIsNotNone(second, why)
+        git(self.co, "checkout", "-q", "-f", "main")
+        first.record["checked_at"] = 0
+        first.save()
+        second.record["checked_at"] = 0
+        second.save()
+        incomplete = MergedPRs(
+            [{"number": n, "body": "", "state": "MERGED", "baseRefName": "main"} for n in range(1, 31)],
+            complete=False,
+        )
+        self.worker.gh.merged_prs.side_effect = [incomplete, []]
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        with patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))):
+            self.assertEqual(self.round(), 0)
+            self.assertNotIn("You are resuming a pull request", prompts[0])
+            git(self.co, "checkout", "-q", "-f", "main")
+            self.assertEqual(self.round(), 0)
+        self.assertIn("You are resuming a pull request", prompts[1])
 
 
 def installed_toolchain():

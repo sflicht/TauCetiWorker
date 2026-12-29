@@ -34,6 +34,7 @@ of the local verification, then CI, like any other PR.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -46,7 +47,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .runtime_status import atomic_json
-from .targets import _markers
+from .targets import _markers, valid_target_slug
 
 SCHEMA = "tauceti-roadmap-parked/v1"
 MAX_AGE_S = 7 * 86400  # a week of main moving on is long enough; older records go to manual recovery
@@ -56,9 +57,9 @@ SOURCES_TIMEOUT_S = 900
 LIBRARY_PREFIX = "TauCeti/"
 WILDCARDS = frozenset({"", "any", "auto"})
 _AREA = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
-_ROADMAP_LINE = re.compile(r"(?m)^Roadmap:\s*([A-Za-z0-9][A-Za-z0-9_-]*)\s*$")
-_CONSUMER_LINE = re.compile(r"(?m)^Consumer roadmap:\s*([A-Za-z0-9][A-Za-z0-9_-]*)\s*$")
-_RECORD_STRINGS = ("id", "focus", "area", "repository", "worker", "branch", "base", "head")
+_RECORD_DIR = re.compile(r"^\d+-[0-9a-f]{8}$")
+_RECORD_STRINGS = ("repository", "worker", "branch", "base", "head")
+_MAX_TIMESTAMP = 1e12
 # The source guards cite `<path>:<line>: ...` (check_source_options, check-imports) or raise
 # `local-checks: <path>: ...` (the roadmap/review import boundary).
 _CITED = re.compile(r"^(?:local-checks: )?(?P<path>[^\s:][^:\n]*\.lean)(?::\d+)?: ")
@@ -113,18 +114,28 @@ def concrete_area(value: object) -> str | None:
     return None
 
 
-def designated_area(body: str, focus: str, round_area: str) -> str | None:
-    """The roadmap this parked commit belongs to for later resume.
+def release_handoff(path: Path | None) -> None:
+    """Remove an unused empty handoff. A request left for recovery is kept."""
+    if path is None:
+        return
+    try:
+        if path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
+            parent = path.parent
+            if parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+    except OSError:
+        return
 
-    A pinned or drawn round keeps that concrete area. An `any` round records the consumer the agent
-    named after an upstream switch, otherwise the target roadmap. A wildcard is never stored."""
-    if concrete_area(round_area):
-        return round_area
-    if match := _CONSUMER_LINE.search(body or ""):
-        return concrete_area(match.group(1))
-    if match := _ROADMAP_LINE.search(body or ""):
-        return concrete_area(match.group(1))
-    return concrete_area(focus)
+
+def bounded_timestamp(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return False
+    return math.isfinite(number) and 0 <= number <= _MAX_TIMESTAMP
 
 
 @dataclass
@@ -153,6 +164,13 @@ def _git(checkout: Path, *args, check=True, env=None) -> str:
     if check and result.returncode:
         raise subprocess.CalledProcessError(result.returncode, args, result.stdout, result.stderr)
     return result.stdout.strip()
+
+
+def _git_bytes(checkout: Path, *args) -> bytes:
+    result = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, check=False)
+    if result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, args, result.stdout, result.stderr)
+    return result.stdout
 
 
 def sources_check(checkout: Path, base: str, *, runner=subprocess.run) -> tuple[int, str]:
@@ -253,14 +271,18 @@ def capture(
         return None, "the checkout has uncommitted or untracked changes"
     if not changed or any(not p.startswith(LIBRARY_PREFIX) for p in changed):
         return None, f"the commit must change only {LIBRARY_PREFIX} files"
+    recorded = concrete_area(area)
+    if recorded is None:
+        return None, "parking needs the concrete roadmap this round pinned or drew"
     body = body_file.read_text(errors="replace")
+    if not body.strip():
+        return None, "the parking request body is empty"
     markers = list(_markers(body))
     if len(markers) != 1:
         return None, f"the PR body needs exactly one tauceti-target marker (found {len(markers)})"
     (focus, ident), _marker = markers[0]
-    recorded = designated_area(body, focus, area)
-    if recorded is None:
-        return None, "the parking request needs a concrete designated roadmap, not a wildcard"
+    if concrete_area(focus) is None or not valid_target_slug(ident):
+        return None, "the target marker needs a concrete roadmap and a valid target id"
     rc, output = sources_check(checkout, base, runner=runner)
     if rc == 0:
         return None, "the sources guard passes; nothing is blocking this commit"
@@ -303,8 +325,8 @@ def capture(
     with tempfile.TemporaryDirectory(prefix=".pending-", dir=parked_dir) as tmp:
         staged = Path(tmp) / "record"
         staged.mkdir()
-        patch = _git(checkout, "format-patch", "-1", "--stdout", "--binary", "HEAD")
-        (staged / "change.patch").write_text(patch + "\n")
+        patch = _git_bytes(checkout, "format-patch", "-1", "--stdout", "--binary", "HEAD")
+        (staged / "change.patch").write_bytes(patch if patch.endswith(b"\n") else patch + b"\n")
         (staged / "body.md").write_text(body)
         atomic_json(staged / "record.json", record)
         os.replace(staged, final)
@@ -316,20 +338,35 @@ def _valid_record(path: Path, record: object) -> bool:
     """Whether `record` and its files are complete enough to resume or retire."""
     if not isinstance(record, dict) or record.get("schema") != SCHEMA:
         return False
-    for key in _RECORD_STRINGS:
-        if concrete_area(record.get(key)) is None and key in {"id", "focus", "area"}:
-            return False
-        if key not in {"id", "focus", "area"} and (not isinstance(record.get(key), str) or not record.get(key)):
-            return False
-    if concrete_area(record.get("area")) is None:
+    if concrete_area(record.get("area")) is None or concrete_area(record.get("focus")) is None:
         return False
+    if not valid_target_slug(record.get("id")):
+        return False
+    for key in _RECORD_STRINGS:
+        if not isinstance(record.get(key), str) or not record.get(key):
+            return False
     for key in ("created_at", "checked_at"):
-        if not isinstance(record.get(key), (int, float)) or isinstance(record.get(key), bool):
+        if not bounded_timestamp(record.get(key)):
             return False
     launches = record.get("launches", 0)
     if not isinstance(launches, int) or isinstance(launches, bool) or launches < 0:
         return False
-    return (path / "change.patch").is_file() and (path / "body.md").is_file()
+    blocked = record.get("blocked_by")
+    if not isinstance(blocked, dict) or blocked.get("phase") != "sources":
+        return False
+    cited = blocked.get("cited")
+    if not isinstance(cited, list) or not cited or any(not isinstance(item, str) or not item for item in cited):
+        return False
+    if not (path / "change.patch").is_file() or not (path / "body.md").is_file():
+        return False
+    try:
+        body = (path / "body.md").read_text()
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not body.strip():
+        return False
+    markers = list(_markers(body))
+    return len(markers) == 1 and markers[0][0] == (record["focus"], record["id"])
 
 
 def quarantine(path: Path, *, log=lambda _m: None) -> Path | None:
@@ -370,13 +407,45 @@ def retire(parked: Parked, reason: str) -> Path:
     return target
 
 
-def candidates(state: Path, *, now=None, log=lambda _m: None) -> list[Parked]:
+def parked_present(state: Path, *, log=lambda _m: None) -> bool:
+    """Whether any parked record directory exists. Unreadable storage skips parking."""
+    parked_dir = root(state) / "parked"
+    try:
+        if not parked_dir.is_dir():
+            return False
+        return any(_RECORD_DIR.fullmatch(path.name) and path.is_dir() for path in parked_dir.iterdir())
+    except OSError as error:
+        log(f"roadmap parking: cannot read parked records ({error}); skipping parking")
+        return False
+
+
+def resume_cursor(state: Path) -> str:
+    try:
+        return (root(state) / "resume-cursor").read_text().strip()
+    except OSError:
+        return ""
+
+
+def set_resume_cursor(state: Path, name: str) -> None:
+    try:
+        root(state).mkdir(parents=True, exist_ok=True)
+        (root(state) / "resume-cursor").write_text(name)
+    except OSError:
+        return
+
+
+def candidates(state: Path, *, now=None, log=lambda _m: None, after: str = "") -> list[Parked]:
     """Parked records due for a gate recheck, oldest first. Expired or exhausted ones are retired."""
     now = time.time() if now is None else now
     found = []
     parked_dir = root(state) / "parked"
-    for path in sorted(parked_dir.iterdir()) if parked_dir.is_dir() else ():
-        if path.name.startswith(".") or not path.is_dir():
+    try:
+        entries = sorted(parked_dir.iterdir()) if parked_dir.is_dir() else ()
+    except OSError as error:
+        log(f"roadmap parking: cannot read parked records ({error}); skipping parking")
+        return []
+    for path in entries:
+        if path.name.startswith(".") or not path.is_dir() or not _RECORD_DIR.fullmatch(path.name):
             continue
         parked = _load(path)
         if parked is None:
@@ -386,7 +455,7 @@ def candidates(state: Path, *, now=None, log=lambda _m: None) -> list[Parked]:
             created = float(parked.record["created_at"])
             checked = float(parked.record["checked_at"])
             launches = int(parked.record.get("launches", 0))
-        except (TypeError, ValueError, KeyError):
+        except (TypeError, ValueError, KeyError, OverflowError):
             quarantine(path, log=log)
             continue
         if now - created > MAX_AGE_S:
@@ -402,6 +471,11 @@ def candidates(state: Path, *, now=None, log=lambda _m: None) -> list[Parked]:
         if now - checked < RECHECK_S:
             continue
         found.append(parked)
+    if after:
+        names = [parked.path.name for parked in found]
+        if after in names:
+            index = names.index(after)
+            found = found[index + 1 :] + found[: index + 1]
     return found
 
 
@@ -444,9 +518,9 @@ def apply(checkout: Path, parked: Parked) -> str:
     """Apply the kept commit on the prepared HEAD, detached, so no branch moves.
 
     Returns `applied` when the checkout now has exactly one new single-parent commit with a nonempty
-    diff, `integrated` when Git replayed the patch without leaving that commit (main already has the
-    change), and `conflict` when the patch no longer applies. Unavailable for local trouble that
-    says nothing about the patch."""
+    diff, `integrated` when Git replayed the patch and HEAD's tree equals the prepared tree, `unexpected`
+    when replay succeeded with a different topology, and `conflict` when the patch no longer applies.
+    Unavailable for local trouble that says nothing about the patch."""
     if subprocess.run(["git", "-C", str(checkout), "var", "GIT_COMMITTER_IDENT"], capture_output=True).returncode:
         raise Unavailable("git has no committer identity in this checkout")
     try:
@@ -455,10 +529,16 @@ def apply(checkout: Path, parked: Parked) -> str:
         raise Unavailable(f"cannot detach the checkout ({error})") from error
     before = _git(checkout, "rev-parse", "HEAD")
     result = subprocess.run(
-        ["git", "-C", str(checkout), "am", "-q", "--3way", str(parked.patch)], capture_output=True, text=True
+        ["git", "-C", str(checkout), "am", "-q", "--3way", "--keep-cr", str(parked.patch)],
+        capture_output=True,
+        text=True,
     )
     if result.returncode == 0:
-        return "applied" if applied_commit(checkout, before) else "integrated"
+        if applied_commit(checkout, before):
+            return "applied"
+        if trees_equal(checkout, before):
+            return "integrated"
+        return "unexpected"
     _git(checkout, "am", "--abort", check=False)
     if _CONFLICT.search(result.stdout + result.stderr):
         return "conflict"
@@ -476,6 +556,14 @@ def applied_commit(checkout: Path, base: str) -> bool:
     except (OSError, subprocess.CalledProcessError) as error:
         raise Unavailable(f"cannot read the applied commit ({error})") from error
     return head != base and parents == [base] and bool(changed)
+
+
+def trees_equal(checkout: Path, base: str) -> bool:
+    """Whether HEAD and `base` name the same tree, the only safe already-integrated case."""
+    try:
+        return _git(checkout, "rev-parse", "HEAD^{tree}") == _git(checkout, "rev-parse", f"{base}^{{tree}}")
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise Unavailable(f"cannot compare the applied tree ({error})") from error
 
 
 def restore(checkout: Path, state: tuple[str | None, str]) -> None:
