@@ -387,6 +387,7 @@ class Resume(Fixture):
         for context in (
             patch("tauceti_worker.worker_sources.current", return_value=None),
             patch.dict(os.environ, {"TAUCETI_BASE_BRANCH": "main"}),
+            patch.object(work, "avoid_list", return_value="none"),
         ):
             context.start()
             self.addCleanup(context.stop)
@@ -1209,20 +1210,18 @@ class Round(Fixture):
         self.assertEqual(json.loads((parked.path / "record.json").read_text())["launches"], 0)
         self.assertEqual(parked.path.parent.name, "parked")
 
-    def test_returned_admission_refusal_refunds_the_attempt(self):
+    def test_returned_admission_refusal_costs_an_attempt(self):
         parked = self.parked_for_resume("CFSGStatement")
         self.launch.return_value = 1
         with (
             patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))),
             patch.object(work, "_agent_never_ran", side_effect=AdmissionUnavailable("api denied")),
         ):
-            for _ in range(2):
-                parked.record["checked_at"] = 0
-                parked.save()
-                git(self.co, "checkout", "-q", "-f", "main")
-                with self.assertRaises(AdmissionUnavailable):
-                    self.round()
-        self.assertEqual(json.loads((parked.path / "record.json").read_text())["launches"], 0)
+            parked.record["checked_at"] = 0
+            parked.save()
+            with self.assertRaises(AdmissionUnavailable):
+                self.round()
+        self.assertEqual(json.loads((parked.path / "record.json").read_text())["launches"], 1)
 
     def test_refund_save_failure_keeps_the_original_exception(self):
         parked = self.parked_for_resume("CFSGStatement")
@@ -1260,6 +1259,115 @@ class Round(Fixture):
             git(self.co, "checkout", "-q", "-f", "main")
             self.assertEqual(self.round(), 0)
         self.assertIn("You are resuming a pull request", prompts[1])
+
+    def test_blocked_guard_rotates_to_the_next_record(self):
+        first = self.parked_for_resume("CFSGStatement")
+        git(self.co, "checkout", "-q", "-f", "main")
+        self.author(branch=f"roadmap/second-{WID}")
+        self.request(body=BODY.replace("big-cell-multiplication", "second-target"))
+        second, why = self.capture()
+        self.assertIsNotNone(second, why)
+        git(self.co, "checkout", "-q", "-f", "main")
+        first.record["checked_at"] = 0
+        first.save()
+        second.record["checked_at"] = 0
+        second.save()
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        guards = Mock(side_effect=[(1, "blocked"), (0, "local-sources: PASS\n")])
+        with patch.object(rp, "sources_check", guards):
+            self.assertEqual(self.round(), 0)
+            self.assertNotIn("You are resuming a pull request", prompts[0])
+            git(self.co, "checkout", "-q", "-f", "main")
+            self.assertEqual(self.round(), 0)
+        self.assertIn("You are resuming a pull request", prompts[1])
+
+    def test_mutated_patch_is_quarantined_before_replay(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        parked.patch.write_bytes(parked.patch.read_bytes().replace(b"theorem x", b"theorem y"))
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        with patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))):
+            self.assertEqual(self.round(), 0)
+        self.assertNotIn("You are resuming a pull request", prompts[0])
+        self.assertTrue((rp.root(self.state) / "quarantine" / parked.path.name).is_dir())
+
+    def test_undecodable_cursor_does_not_stop_resume(self):
+        self.parked_for_resume("CFSGStatement")
+        (rp.root(self.state) / "resume-cursor").write_bytes(b"\xff")
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        with patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))):
+            self.assertEqual(self.round(), 0)
+        self.assertIn("You are resuming a pull request", prompts[0])
+
+    def test_invalid_stored_branch_is_quarantined_and_fresh_work_runs(self):
+        parked = self.parked_for_resume("CFSGStatement")
+        parked.record["branch"] = "progress/other"
+        parked.save()
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        self.assertEqual(self.round(), 0)
+        self.assertNotIn("You are resuming a pull request", prompts[0])
+        self.assertTrue((rp.root(self.state) / "quarantine" / parked.path.name).is_dir())
+
+    def test_whitespace_fix_does_not_rewrite_a_replayed_tree(self):
+        payload = "x\r\ny\r\n"
+        self.author(text=payload)
+        self.request()
+        parked, why = self.capture()
+        self.assertIsNotNone(parked, why)
+        git(self.co, "checkout", "-q", "-f", "main")
+        git(self.co, "config", "apply.whitespace", "fix")
+        self.assertEqual(rp.apply(self.co, parked), "applied")
+        self.assertEqual((self.co / NEW_FILE).read_bytes(), payload.encode())
+
+    def test_non_utf8_filename_does_not_abort_replay(self):
+        raw = b"TauCeti/Algebra/Chevalley/caf\xff.lean"
+        path = os.fsdecode(raw)
+        self.author(path=path)
+        self.request()
+        parked, why = self.capture()
+        self.assertIsNotNone(parked, why)
+        git(self.co, "checkout", "-q", "-f", "main")
+        self.assertEqual(rp.apply(self.co, parked), "applied")
+        self.assertTrue(rp.applied_commit(self.co, self.base))
+
+    def test_hold_lookup_failure_restores_main(self):
+        self.parked_for_resume("CFSGStatement")
+        before = git(self.co, "rev-parse", "HEAD")
+
+        def holds(gh, area, respect):
+            if area == "ChevalleyGroups":
+                raise Die("roadmap: cannot read administrative holds")
+            return "none"
+
+        with (
+            patch.object(work, "avoid_list", side_effect=holds),
+            patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))),
+        ):
+            with self.assertRaises(Die):
+                self.round()
+        self.assertEqual(git(self.co, "symbolic-ref", "--short", "HEAD"), "main")
+        self.assertEqual(git(self.co, "rev-parse", "HEAD"), before)
+
+    def test_failed_head_read_does_not_stop_an_ordinary_round(self):
+        prompts = []
+        self.launch.side_effect = lambda checkout, prompt, *a, **kw: prompts.append(prompt) or 0
+        with patch.object(work, "_checkout_head", return_value=None):
+            self.assertEqual(self.round(), 0)
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn("## If a worker-side source guard blocks", prompts[0])
+
+    def test_fleet_refusal_restores_main(self):
+        self.parked_for_resume("CFSGStatement")
+        before = git(self.co, "rev-parse", "HEAD")
+        self.launch.side_effect = AdmissionUnavailable("CI priority")
+        with patch.object(rp, "sources_check", Mock(return_value=(0, "local-sources: PASS\n"))):
+            with self.assertRaises(AdmissionUnavailable):
+                self.round()
+        self.assertEqual(git(self.co, "symbolic-ref", "--short", "HEAD"), "main")
+        self.assertEqual(git(self.co, "rev-parse", "HEAD"), before)
 
 
 def installed_toolchain():

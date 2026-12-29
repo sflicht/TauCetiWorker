@@ -33,6 +33,7 @@ of the local verification, then CI, like any other PR.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -59,6 +60,8 @@ WILDCARDS = frozenset({"", "any", "auto"})
 _AREA = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _RECORD_DIR = re.compile(r"^\d+-[0-9a-f]{8}$")
 _RECORD_STRINGS = ("repository", "worker", "branch", "base", "head")
+_OBJECT_ID = re.compile(r"^[0-9a-f]{40}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _MAX_TIMESTAMP = 1e12
 # The source guards cite `<path>:<line>: ...` (check_source_options, check-imports) or raise
 # `local-checks: <path>: ...` (the roadmap/review import boundary).
@@ -326,7 +329,9 @@ def capture(
         staged = Path(tmp) / "record"
         staged.mkdir()
         patch = _git_bytes(checkout, "format-patch", "-1", "--stdout", "--binary", "HEAD")
-        (staged / "change.patch").write_bytes(patch if patch.endswith(b"\n") else patch + b"\n")
+        patch = patch if patch.endswith(b"\n") else patch + b"\n"
+        record["patch_sha256"] = hashlib.sha256(patch).hexdigest()
+        (staged / "change.patch").write_bytes(patch)
         (staged / "body.md").write_text(body)
         atomic_json(staged / "record.json", record)
         os.replace(staged, final)
@@ -345,20 +350,35 @@ def _valid_record(path: Path, record: object) -> bool:
     for key in _RECORD_STRINGS:
         if not isinstance(record.get(key), str) or not record.get(key):
             return False
+    if not _OBJECT_ID.fullmatch(record["head"]) or not _OBJECT_ID.fullmatch(record["base"]):
+        return False
+    if not valid_resume_branch(record["branch"], record["worker"]):
+        return False
     for key in ("created_at", "checked_at"):
         if not bounded_timestamp(record.get(key)):
             return False
-    launches = record.get("launches", 0)
+    if "launches" not in record:
+        return False
+    launches = record.get("launches")
     if not isinstance(launches, int) or isinstance(launches, bool) or launches < 0:
         return False
     blocked = record.get("blocked_by")
     if not isinstance(blocked, dict) or blocked.get("phase") != "sources":
         return False
     cited = blocked.get("cited")
-    if not isinstance(cited, list) or not cited or any(not isinstance(item, str) or not item for item in cited):
+    if not isinstance(cited, list) or not cited or any(not isinstance(item, str) or not item.strip() for item in cited):
         return False
     if not (path / "change.patch").is_file() or not (path / "body.md").is_file():
         return False
+    digest = record.get("patch_sha256")
+    if digest is not None:
+        if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+            return False
+        try:
+            if hashlib.sha256((path / "change.patch").read_bytes()).hexdigest() != digest:
+                return False
+        except OSError:
+            return False
     try:
         body = (path / "body.md").read_text()
     except (OSError, UnicodeDecodeError):
@@ -419,10 +439,19 @@ def parked_present(state: Path, *, log=lambda _m: None) -> bool:
         return False
 
 
+def valid_resume_branch(branch: object, worker: object) -> bool:
+    """A stored roadmap branch: `roadmap/` family, this worker's suffix, and a legal Git ref."""
+    if not isinstance(branch, str) or not isinstance(worker, str) or not worker:
+        return False
+    if not branch.startswith("roadmap/") or not branch.endswith(f"-{worker}") or any(c in branch for c in " \0\n\t"):
+        return False
+    return subprocess.run(["git", "check-ref-format", "--branch", branch], capture_output=True).returncode == 0
+
+
 def resume_cursor(state: Path) -> str:
     try:
-        return (root(state) / "resume-cursor").read_text().strip()
-    except OSError:
+        return (root(state) / "resume-cursor").read_bytes().decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError):
         return ""
 
 
@@ -454,7 +483,7 @@ def candidates(state: Path, *, now=None, log=lambda _m: None, after: str = "") -
         try:
             created = float(parked.record["created_at"])
             checked = float(parked.record["checked_at"])
-            launches = int(parked.record.get("launches", 0))
+            launches = int(parked.record["launches"])
         except (TypeError, ValueError, KeyError, OverflowError):
             quarantine(path, log=log)
             continue
@@ -472,10 +501,9 @@ def candidates(state: Path, *, now=None, log=lambda _m: None, after: str = "") -
             continue
         found.append(parked)
     if after:
-        names = [parked.path.name for parked in found]
-        if after in names:
-            index = names.index(after)
-            found = found[index + 1 :] + found[: index + 1]
+        found = [parked for parked in found if parked.path.name > after] + [
+            parked for parked in found if parked.path.name <= after
+        ]
     return found
 
 
@@ -529,7 +557,19 @@ def apply(checkout: Path, parked: Parked) -> str:
         raise Unavailable(f"cannot detach the checkout ({error})") from error
     before = _git(checkout, "rev-parse", "HEAD")
     result = subprocess.run(
-        ["git", "-C", str(checkout), "am", "-q", "--3way", "--keep-cr", str(parked.patch)],
+        [
+            "git",
+            "-C",
+            str(checkout),
+            "-c",
+            "apply.whitespace=nowarn",
+            "am",
+            "-q",
+            "--3way",
+            "--keep-cr",
+            "--whitespace=nowarn",
+            str(parked.patch),
+        ],
         capture_output=True,
         text=True,
     )
@@ -552,10 +592,9 @@ def applied_commit(checkout: Path, base: str) -> bool:
     try:
         head = _git(checkout, "rev-parse", "HEAD")
         parents = _git(checkout, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
-        changed = _git(checkout, "diff", "--name-only", base, "HEAD")
     except (OSError, subprocess.CalledProcessError) as error:
         raise Unavailable(f"cannot read the applied commit ({error})") from error
-    return head != base and parents == [base] and bool(changed)
+    return head != base and parents == [base] and not trees_equal(checkout, base)
 
 
 def trees_equal(checkout: Path, base: str) -> bool:
@@ -590,6 +629,26 @@ def start_branch(checkout: Path, parked: Parked) -> str:
     parked.record["resume_branch"] = name
     parked.save()
     return name
+
+
+def patch_matches(parked: Parked) -> bool:
+    """Whether the stored patch still matches the digest recorded at capture, when one exists."""
+    digest = parked.record.get("patch_sha256")
+    if digest is None:
+        return True
+    try:
+        return hashlib.sha256(parked.patch.read_bytes()).hexdigest() == digest
+    except OSError:
+        return False
+
+
+def library_only_change(checkout: Path, base: str) -> bool:
+    """Whether the applied commit still changes only library files."""
+    try:
+        changed = _changed(checkout, base)
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return bool(changed) and all(path.startswith(LIBRARY_PREFIX) for path in changed)
 
 
 def mark_checked(parked: Parked, *, now=None) -> None:

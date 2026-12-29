@@ -41,8 +41,9 @@ the worker keeps the commit only if all hold:
   fails, every output line is a recognised finding or progress line, and every cited file is a
   tracked library file on the base that the commit does not change.
 
-It then stores `change.patch` as raw `format-patch` bytes, plus `body.md` and `record.json`, under
-`<state>/roadmap-parking/parked/<id>/`.
+It then stores `change.patch` as raw `format-patch` bytes, a SHA-256 of those bytes, plus `body.md`
+and `record.json`, under `<state>/roadmap-parking/parked/<id>/`. Records whose patch digest,
+branch, head, citations or launch counter are damaged are quarantined.
 
 ## Resume
 
@@ -61,25 +62,29 @@ still overrides the skip of that pinned area.
 Without launching an agent it checks that no open or merged pull request carries the marker. One
 merged listing is used for both the marker check and coverage. A truncated listing that cannot
 prove absence defers the record, records the recheck time, and rotates which due record is tried
-first next round. A merged partial marker does not complete the target, matching target-list
-semantics. The first eligible superseded record ends the scan and the round authors fresh work.
-The worker then applies the patch detached on the prepared base and requires exactly one new
-single-parent commit with a nonempty diff. A clean replay is retired as already integrated only
-when the resulting tree equals the prepared tree; any other successful topology is quarantined.
-It reruns `sources` and takes the authoring claim. A claim-namespace lookup failure keeps the
-record and continues to ordinary authoring. If any step fails, the checkout is restored exactly
-as prepared (the round stops if that cannot be confirmed). If all pass, the commit gets a fresh
-local branch and the agent runs `prompts/roadmap-resume.md`: full local verification on current
-`main`, then the usual `git-safe-push` and `gh-safe-pr-create`. The resume prompt reads
-administrative holds for the record's designated area and its target focus. A refusal or launch
-failure before the agent process or API inference starts refunds that launch. Damaged records
-are quarantined, not resumed. Older records whose stored area is a wildcard are left for manual
-recovery.
+first next round. The same rotation happens on every other path that consumes the round's check.
+A merged partial marker does not complete the target, matching target-list semantics. The first
+eligible superseded record ends the scan and the round authors fresh work. The worker verifies
+the patch digest, applies the patch detached on the prepared base with whitespace repair disabled,
+and requires exactly one new single-parent commit with a nonempty diff that still changes only
+library files. A clean replay is retired as already integrated only when the resulting tree equals
+the prepared tree; any other successful topology is quarantined. It reruns `sources` and takes
+the authoring claim. Holds for the designated area and focus are read before the resume branch is
+checked out. A claim-namespace lookup failure keeps the record and continues to ordinary
+authoring. If any step fails, the checkout is restored exactly as prepared (the round stops if
+that cannot be confirmed). If all pass, the commit gets a fresh local branch and the agent runs
+`prompts/roadmap-resume.md`: full local verification on current `main`, then the usual
+`git-safe-push` and `gh-safe-pr-create`. The launch is charged when that resume is prepared. Only
+an `AdmissionUnavailable` or `AgentLaunchUnavailable` raised before the agent process starts
+refunds the attempt and restores the prepared checkout. A returned refusal, a guardian exit, or a
+failure after the process starts stays charged; the two-launch cap and seven-day expiry bound
+that cost. Damaged records are quarantined, not resumed. Older records whose stored area is a
+wildcard are left for manual recovery.
 
 ## Limits and recovery
 
-A record gets two agent launches and lives seven days. A refusal before the agent starts does not
-count as a launch. Records that expire, run out of launches, no longer apply, are already on
+A record gets two agent launches and lives seven days. Only a typed pre-start refusal raised
+before the agent process starts is refunded. A returned refusal costs an attempt. Records that expire, run out of launches, no longer apply, are already on
 main, are superseded by an open or merged pull request, or have been published move to
 `<state>/roadmap-parking/expired/<id>/` with a `retired_because` field; damaged records move to
 `<state>/roadmap-parking/quarantine/<id>/`. Nothing is deleted. To recover one by hand, `git am`
