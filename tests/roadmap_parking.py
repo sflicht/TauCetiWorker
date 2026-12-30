@@ -1831,6 +1831,72 @@ class Round(Fixture):
         self.assertEqual(git(self.co, "rev-list", "--count", f"{main}..HEAD"), "1")
         self.assertTrue(rp.resume_ready(self.co, parked.replayed, main))
 
+    def test_unrelated_filter_is_never_invoked_on_replay_retire_or_restore(self):
+        other = self.co / "other.txt"
+        other.write_text("keep\n")
+        git(self.co, "add", "other.txt")
+        git(self.co, "commit", "-qm", "unrelated")
+        self.base = git(self.co, "rev-parse", "HEAD")
+        parked = self.park()
+        log = self.root / "filter.log"
+        driver = self.root / "filter.sh"
+        driver.write_text(f"#!/bin/sh\necho invoked >> {log}\ncat\n")
+        driver.chmod(0o755)
+        (self.co / ".gitattributes").write_text("other.txt filter=probe\n")
+        git(self.co, "add", ".gitattributes")
+        git(self.co, "commit", "-qm", "attributes")
+        git(self.co, "config", "filter.probe.smudge", str(driver))
+        git(self.co, "config", "filter.probe.clean", str(driver))
+        git(self.co, "config", "filter.probe.required", "true")
+        main = git(self.co, "rev-parse", "HEAD")
+        log.unlink(missing_ok=True)
+        self.assertEqual(rp.apply(self.co, parked), "applied")
+        rp.restore(self.co, ("main", main))
+        self.assertFalse(log.exists())
+        self.assertEqual(git(self.co, "symbolic-ref", "--short", "HEAD"), "main")
+        self.assertEqual(other.read_text(), "keep\n")
+        (self.co / NEW_FILE).parent.mkdir(parents=True, exist_ok=True)
+        (self.co / NEW_FILE).write_text("theorem x : True := trivial\n")
+        git(self.co, "add", NEW_FILE)
+        git(self.co, "commit", "-qm", "main already has the parked file")
+        log.unlink(missing_ok=True)
+        self.assertEqual(rp.apply(self.co, parked), "integrated")
+        rp.restore(self.co, ("main", git(self.co, "rev-parse", "HEAD")))
+        self.assertFalse(log.exists())
+        self.assertEqual(git(self.co, "status", "--porcelain"), "")
+
+    def _red_restore(self, detach):
+        leaf = self.co / "TauCeti/X"
+        leaf.parent.mkdir(parents=True, exist_ok=True)
+        leaf.write_text("file\n")
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "file X")
+        self.base = git(self.co, "rev-parse", "HEAD")
+        git(self.co, "checkout", "-q", "-b", f"roadmap/split-{WID}")
+        leaf.unlink()
+        leaf.mkdir()
+        (leaf / "file").write_text("nested\n")
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-qm", "directory X")
+        self.request()
+        parked, why = self.capture()
+        self.assertIsNotNone(parked, why)
+        git(self.co, "checkout", "-q", "-f", "main")
+        if detach:
+            git(self.co, "checkout", "-q", "--detach", "main")
+        prepared = rp.head_state(self.co)
+        self.assertEqual(rp.apply(self.co, parked), "applied")
+        rp.restore(self.co, prepared)
+        self.assertEqual(rp.head_state(self.co), prepared)
+        self.assertTrue((self.co / "TauCeti/X").is_file())
+        self.assertEqual(git(self.co, "status", "--porcelain"), "")
+
+    def test_red_guard_restores_a_file_replaced_by_a_directory_when_attached(self):
+        self._red_restore(False)
+
+    def test_red_guard_restores_a_file_replaced_by_a_directory_when_detached(self):
+        self._red_restore(True)
+
 
 def installed_toolchain():
     """A Lean toolchain elan already has, for the real `sources` phase; None skips that test."""

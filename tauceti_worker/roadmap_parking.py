@@ -719,42 +719,86 @@ def _matches(checkout: Path, rev: str, parked: Parked, blobs: list[bytes | None]
     return True
 
 
+def _remove_worktree_path(target: Path) -> None:
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.is_dir():
+        shutil.rmtree(target)
+
+
+def _ensure_parent(checkout: Path, path: str) -> None:
+    parent = (checkout / path).parent
+    if parent == checkout or checkout in parent.parents or parent == checkout:
+        pass
+    cursor = checkout
+    for part in Path(path).parts[:-1]:
+        cursor = cursor / part
+        if cursor.is_symlink() or cursor.is_file():
+            cursor.unlink()
+        cursor.mkdir(exist_ok=True)
+
+
+def _write_blob(checkout: Path, path: str, mode: str, data: bytes) -> None:
+    target = checkout / path
+    _ensure_parent(checkout, path)
+    if target.is_symlink() or target.exists():
+        _remove_worktree_path(target)
+    if mode == "120000":
+        target.symlink_to(os.fsdecode(data))
+        return
+    target.write_bytes(data)
+    target.chmod(0o755 if mode == "100755" else 0o644)
+
+
 def _checkout_raw(checkout: Path, commit: str, branch: str | None = None) -> None:
-    """Point HEAD at `commit` and write index blobs directly, without hooks or filters."""
+    """Move HEAD and the index with plumbing, and rewrite only paths whose tree entry changed."""
+    previous = _git(checkout, "rev-parse", "HEAD")
+    before, after = _tree(checkout, previous), _tree(checkout, commit)
+    changed = sorted(path for path in set(before) | set(after) if before.get(path) != after.get(path))
     if branch is None:
-        _git(checkout, "checkout", "-q", "-f", "--detach", commit)
+        _git(checkout, "update-ref", "--no-deref", "HEAD", commit)
     else:
         _git(checkout, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
     _git(checkout, "read-tree", commit)
-    paths = _tree(checkout, commit)
-    for path, (mode, kind, oid) in paths.items():
-        if kind != "blob":
+    for path in sorted(changed, key=lambda item: item.count("/"), reverse=True):
+        if path not in after:
+            _remove_worktree_path(checkout / path)
+    for path in changed:
+        entry = after.get(path)
+        if entry is None or entry[1] != "blob":
             continue
-        target = checkout / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        data = _git_bytes(checkout, "cat-file", "blob", oid)
-        if mode == "120000":
-            if target.exists() or target.is_symlink():
-                target.unlink()
-            target.symlink_to(os.fsdecode(data))
-        else:
-            target.write_bytes(data)
-            target.chmod(0o755 if mode == "100755" else 0o644)
-    _git(checkout, "checkout-index", "-a", "-f")
-    # checkout-index can still smudge; rewrite raw bytes afterwards so the worktree matches the blobs.
-    for path, (mode, kind, oid) in paths.items():
-        if kind != "blob":
+        _write_blob(checkout, path, entry[0], _git_bytes(checkout, "cat-file", "blob", entry[2]))
+
+
+def _worktree_clean(checkout: Path) -> bool:
+    """Whether the index and worktree match HEAD, without running clean or smudge filters."""
+    head = _git(checkout, "rev-parse", "HEAD")
+    if _run(checkout, "diff-index", "--cached", "--quiet", head).returncode:
+        return False
+    raw = _git_bytes(checkout, "ls-files", "-s", "-z")
+    for item in raw.split(b"\0"):
+        if not item:
             continue
-        target = checkout / path
-        data = _git_bytes(checkout, "cat-file", "blob", oid)
+        meta, path = item.split(b"\t", 1)
+        mode, oid, _stage = meta.decode("ascii").split()
+        target = checkout / os.fsdecode(path)
         if mode == "120000":
-            if not target.is_symlink() or os.fsencode(os.readlink(target)) != data:
-                if target.exists() or target.is_symlink():
-                    target.unlink()
-                target.symlink_to(os.fsdecode(data))
-        elif not target.is_file() or target.read_bytes() != data:
-            target.write_bytes(data)
-            target.chmod(0o755 if mode == "100755" else 0o644)
+            if not target.is_symlink() or os.fsencode(os.readlink(target)) != _git_bytes(
+                checkout, "cat-file", "blob", oid
+            ):
+                return False
+        elif (
+            not target.is_file()
+            or target.is_symlink()
+            or target.read_bytes() != _git_bytes(checkout, "cat-file", "blob", oid)
+        ):
+            return False
+        elif mode == "100755" and not (target.stat().st_mode & 0o111):
+            return False
+        elif mode == "100644" and (target.stat().st_mode & 0o111):
+            return False
+    extra = _git_bytes(checkout, "ls-files", "-o", "--exclude-standard", "-z")
+    return not any(extra.split(b"\0"))
 
 
 def resume_ready(checkout: Path, commit: str, base: str) -> bool:
@@ -762,10 +806,10 @@ def resume_ready(checkout: Path, commit: str, base: str) -> bool:
     try:
         head = _git(checkout, "rev-parse", "HEAD")
         parents = _git(checkout, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
-        dirty = _git(checkout, "status", "--porcelain", "--untracked-files=all")
+        clean = _worktree_clean(checkout)
     except (OSError, subprocess.CalledProcessError) as error:
         raise Unavailable(f"cannot verify the resumed checkout ({error})") from error
-    return head == commit and parents == [base] and not dirty
+    return head == commit and parents == [base] and clean
 
 
 def _replay_matches(checkout: Path, base: str, parked: Parked, blobs: list[bytes | None]) -> bool:
@@ -789,13 +833,15 @@ def _replay_matches(checkout: Path, base: str, parked: Parked, blobs: list[bytes
 def restore(checkout: Path, state: tuple[str | None, str]) -> None:
     branch, head = state
     try:
+        if head_state(checkout) == state and _worktree_clean(checkout):
+            return
         if branch is None:
             _checkout_raw(checkout, head)
         else:
             _git(checkout, "update-ref", f"refs/heads/{branch}", head)
             _checkout_raw(checkout, head, branch)
         _git(checkout, "clean", "-fdxq", "-e", ".lake")
-        dirty = _git(checkout, "status", "--porcelain")
+        dirty = not _worktree_clean(checkout)
         restored = head_state(checkout)
     except (OSError, subprocess.CalledProcessError, Unavailable) as error:
         raise Unavailable(f"could not restore the prepared checkout after a parked-commit recheck ({error})") from error

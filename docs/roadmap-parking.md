@@ -41,8 +41,8 @@ the worker keeps the commit only if all hold:
   fails, every output line is a recognised finding or progress line, and every cited file is a
   tracked library file on the base that the commit does not change.
 
-It then stores, for each changed `TauCeti/` path, the base blob id (or `absent`), the post-image
-mode, and the full post-image bytes, plus `message.txt` taken from the raw commit object,
+It then stores, for each changed `TauCeti/` path, the base mode and blob id (or `absent`), the
+post-image mode, and the full post-image bytes, plus `message.txt` taken from the raw commit object,
 `body.md`, and a SHA-256 of that canonical manifest, under
 `<state>/roadmap-parking/parked/<id>/`. Capture reads blobs with `git cat-file` and `git ls-tree`.
 Records in an earlier format, or whose digest, branch, head, citations or launch counter are
@@ -78,8 +78,9 @@ exists. It resumes only when every captured path on current main still has the c
 mode and blob, or is still absent. If main already equals the authored result, mode included,
 the record is retired as integrated. Any other change, including a deletion, a mode change or
 an edit of a touched file, retires the record as superseded. The commit is then built with a
-temporary index, `hash-object`, `write-tree` and `commit-tree`. Checkout disables hooks and
-filters, and the worktree is rewritten from the raw blobs. After checkout and again immediately
+temporary index, `hash-object`, `write-tree` and `commit-tree`. HEAD and the index move with
+plumbing, and only changed paths are written from raw blobs, so hooks and filters do not run.
+After checkout and again immediately
 before launch, HEAD must be that commit, exactly one commit on main, with a clean index and
 worktree. It reruns `sources` and takes
 the authoring claim. Holds for the designated area and focus are read before the resume branch is
@@ -106,7 +107,7 @@ before the agent process starts is refunded. A returned refusal costs an attempt
 main, are superseded by an open or merged pull request, or have been published move to
 `<state>/roadmap-parking/expired/<id>/` with a `retired_because` field; damaged records move to
 `<state>/roadmap-parking/quarantine/<id>/`. Nothing is deleted. To recover one by hand, write
-each stored post-image onto `main` only where the base blob still matches, commit with
+each stored post-image onto `main` only where the base mode and blob still match, commit with
 `message.txt`, and use its `body.md`.
 
 ## Known limitations
@@ -122,4 +123,6 @@ each stored post-image onto `main` only where the base blob still matches, commi
 - R7-11: a commit message in a non-UTF-8 encoding can change subject when replayed.
 - R7-12: capture still reads a shortened branch name, and a raw-byte branch can be quarantined later.
 - R4-4: a fault-injected exception can misreport a started process as a pre-start failure and refund it.
-- R4-9: a citation is accepted when it is a non-blank library path, without a further plausibility check.
+- R4-9: stored citations are checked only for nonblank strings. Replay does not verify that they name unchanged library files.
+- F3: resume checkout currently reads every tracked blob, so an unrelated large file can exhaust memory.
+- F4: a late fallback from a failed resume can omit the fresh round's parking handoff.
