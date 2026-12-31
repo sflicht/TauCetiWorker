@@ -26,6 +26,13 @@ UNCHANGED_REVIEW_TTL_S. When the shared state service lacks a PR's review histor
 cannot see that verdict itself and hands the PR to the engine, which spends about five REST reads
 to find it unchanged. Recorded per worker only, every worker on the host paid those reads once
 per PR; recorded here, the host pays them once.
+
+When a contest round finds that reply already answered on GitHub, the answered reply id is
+recorded here for that exact head. Survey selection compares reply ids, so a stale integer
+`replies_through` cannot keep re-offering the same contest. A newer reply id is still offered,
+and a new head is a different record. The timestamp unchanged-review record is not used for
+that comparison: a contest round that posts only part of the replies must not hide an
+unanswered reply on another rubric.
 """
 
 from __future__ import annotations
@@ -255,6 +262,40 @@ def unchanged_review_noted(scope: str, pr: int, head: str, *, now: float | None 
 def unchanged_review_noted_at(scope: str, pr: int, head: str, *, now: float | None = None) -> float | None:
     """When a worker on this host found this head's verdict already published, or None."""
     return _head_noted_at("unchanged", UNCHANGED_REVIEW_TTL_S, scope, pr, head, now)
+
+
+def _answered_contest_path(scope: str, pr: int, head: str) -> Path | None:
+    shared = os.environ.get("TAUCETI_GITHUB_SHARED_DIR")
+    if not shared or not pr or not head:
+        return None
+    return Path(shared) / "review-contest-answered" / (_key(scope, f"contest-answered/{pr}/{head}") + ".json")
+
+
+def note_answered_contest(scope: str, pr: int, head: str, reply_id: int) -> None:
+    """Record that the engine found contest reply `reply_id` already answered at this exact head."""
+    path = _answered_contest_path(scope, pr, head)
+    if path is None or type(reply_id) is not int or reply_id <= 0:
+        return
+    try:
+        previous = answered_contest_reply(scope, pr, head)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+        temporary.write_text(json.dumps({"reply_id": max(previous, reply_id)}))
+        os.replace(temporary, path)
+    except OSError:
+        pass  # without the record, peers each pay one more engine check
+
+
+def answered_contest_reply(scope: str, pr: int, head: str) -> int:
+    """The highest contest reply id a worker on this host found already answered at `head`, or 0."""
+    path = _answered_contest_path(scope, pr, head)
+    if path is None:
+        return 0
+    try:
+        value = json.loads(path.read_text()).get("reply_id")
+    except (OSError, ValueError, AttributeError):
+        return 0
+    return value if type(value) is int and value > 0 else 0
 
 
 def scope_of(source) -> str:

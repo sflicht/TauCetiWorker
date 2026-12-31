@@ -340,6 +340,23 @@ def _note_published(w, pr: int, head: str, at: float, *, shared: bool = True) ->
             pass
 
 
+def _note_answered_contest(w, pr: int, head: str, reply_id: int) -> None:
+    """Record that a contest at `head` was already answered through `reply_id` on GitHub.
+
+    Written only after a contest round the engine reports unchanged. A round that posts is a
+    partial publication until the scoreboard watermark advances, so it must not write this.
+    """
+    if type(reply_id) is not int or reply_id <= 0:
+        return
+    peer_claims.note_answered_contest(_claim_scope(w), pr, head, reply_id)
+    record = getattr(w.counters, "record_answered_contest", None)
+    if record:
+        try:
+            record(pr, head, reply_id)
+        except OSError:
+            pass
+
+
 def _fix_cap_spent(w, c: Candidate) -> bool:
     """Whether review already sent back MAX_FIX_ROUNDS_WITHOUT_APPROVAL other heads of this PR on this host."""
     return len(peer_claims.fixed_heads(_claim_scope(w), c.pr) - {c.head}) >= MAX_FIX_ROUNDS_WITHOUT_APPROVAL
@@ -1864,7 +1881,10 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
             reply = w.rs.newest_contest_reply(c.pr, force=True)
             through = meta.data.get("replies_through")
             through = through if isinstance(through, int) else 0
-            pending_contest = bool(reply and reply["id"] > through)
+            from .survey import _answered_contest_reply, contest_reply_answered
+
+            answered = _answered_contest_reply(w.counters, c.pr, c.head, _claim_scope(w))
+            pending_contest = bool(reply and not contest_reply_answered(reply, through, answered))
         attempts = w.counters.read(f"fix-{c.pr}-{c.head[:12]}")
         disp, why = fix_disposition(
             meta,
@@ -1891,7 +1911,10 @@ def _still_actionable_direct(stage: str, w: Worker, sv: Survey, c: Candidate, *,
         # review may have adjudicated this reply already (its watermark passes the reply id), and a
         # peer's 👀 claim may have landed on it after the survey looked.
         through = meta.data.get("replies_through")
-        if isinstance(through, int) and reply["id"] <= through:
+        from .survey import _answered_contest_reply, contest_reply_answered
+
+        answered = _answered_contest_reply(w.counters, c.pr, c.head, _claim_scope(w))
+        if contest_reply_answered(reply, through, answered):
             log(f"  review #{c.pr}: this contest was adjudicated since the survey — skipping")
             if w.rs.ledger_clean_head(c.pr) == c.head:
                 # Spare the next surveys the same fresh reads: a survey without the scoreboard
@@ -2594,6 +2617,12 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
                 # engine ran is newer than the record, so the survey still offers it.
                 # The guard record governs a diff-guard outcome, green build included.
                 _note_published(w, pr, head, github_started, shared=result.get("outcome") != "diff-guard")
+                # A contest the engine found already answered on GitHub must not be re-offered
+                # from a stale mirrored watermark. Record the reply id, not the round's time:
+                # a later partial publication uses the timestamp record, which contest
+                # selection ignores while an integer watermark is present.
+                if c.contest:
+                    _note_answered_contest(w, pr, head, getattr(c, "contest_reply_id", 0))
                 w.rs.bust(pr)
                 from .activity import select
 

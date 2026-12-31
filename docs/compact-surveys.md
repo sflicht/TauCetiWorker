@@ -58,7 +58,10 @@ use the direct facade and its existing transport budgets.
 
 A missing scoreboard in a complete issue
 history means absence; missing issue coverage uses the existing comment reader.
-Partial review coverage similarly uses the existing contest reader. Claim expiry
+Partial review coverage similarly uses the existing contest reader. When a
+contest round finds the reply already answered on GitHub, workers sharing the
+host state skip that same reply id at that head even if the mirrored scoreboard
+watermark is stale; a newer reply id is still offered. Claim expiry
 is checked against the worker clock and the exact head, never against projection
 time. Existing targeted checks and post-write cache invalidation discard the
 survey seed for that PR.

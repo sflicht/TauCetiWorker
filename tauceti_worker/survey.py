@@ -149,6 +149,25 @@ class Counters:
             return None
         return at if value.get("head") == head and 0 <= time.time() - at < ttl else None
 
+    def record_answered_contest(self, pr: int, head: str, reply_id: int) -> None:
+        """Remember that the engine found contest reply `reply_id` already answered at `head`."""
+        if type(reply_id) is not int or reply_id <= 0 or not head:
+            return
+        previous = self.answered_contest_reply(pr, head)
+        self._atomic_write(
+            f"review-contest-answered-{pr}.json",
+            json.dumps({"head": head, "reply_id": max(previous, reply_id)}),
+        )
+
+    def answered_contest_reply(self, pr: int, head: str) -> int:
+        """The contest reply id this worker found already answered at `head`, or 0."""
+        try:
+            value = json.loads((self.state / f"review-contest-answered-{pr}.json").read_text())
+            reply_id = value["reply_id"]
+        except (OSError, ValueError, TypeError, KeyError):
+            return 0
+        return reply_id if value.get("head") == head and type(reply_id) is int and reply_id > 0 else 0
+
     def foreign_repair_launched(self, pr: int) -> bool:
         # An unreadable/malformed receipt still consumes the optional canary.
         return (self.state / f"rebase-foreign-launch-{pr}.json").exists()
@@ -294,6 +313,34 @@ def _unchanged_review_at(counters, pr: int, head: str, scope: str = "") -> float
 
 def _unchanged_review_recent(counters, pr: int, head: str, scope: str = "") -> bool:
     return _unchanged_review_at(counters, pr, head, scope) is not None
+
+
+def _answered_contest_reply(counters, pr: int, head: str, scope: str = "") -> int:
+    """The highest contest reply id this worker, or a peer on the host, found answered at `head`."""
+    best = 0
+    check = getattr(counters, "answered_contest_reply", None)
+    if check:
+        value = check(pr, head)
+        if type(value) is int and value > 0:
+            best = value
+    if scope:
+        best = max(best, peer_claims.answered_contest_reply(scope, pr, head))
+    return best
+
+
+def contest_reply_answered(reply, through, answered: int = 0) -> bool:
+    """Whether this contest reply is already answered at the current head.
+
+    Coverage is by reply id: the scoreboard watermark, or a record written after the engine
+    found that reply already answered. Timestamps are not used, so a contest round that posts
+    only some of the replies cannot hide a later unanswered reply on another rubric.
+    """
+    if not isinstance(reply, dict) or type(reply.get("id")) is not int:
+        return False
+    reply_id = reply["id"]
+    if type(answered) is int and answered > 0 and reply_id <= answered:
+        return True
+    return type(through) is int and reply_id <= through
 
 
 def target_marker_focuses(body: str) -> tuple[str, ...]:
@@ -1507,10 +1554,10 @@ def classify_survey(
         if not reply:
             continue
         through = m.data.get("replies_through")
-        if isinstance(through, int):
-            if reply["id"] <= through:
-                continue  # already adjudicated by some review round
-        elif published_at is not None:
+        answered = _answered_contest_reply(counters, p.number, p.head_oid, scope)
+        if contest_reply_answered(reply, through, answered):
+            continue  # already adjudicated by some review round, or found answered on GitHub
+        if not isinstance(through, int) and published_at is not None:
             # No watermark to compare with: a reply older than the published-verdict record was
             # there for the round that made it, and offering it would repeat on every survey.
             created = _parse_iso8601(reply.get("created_at"))
@@ -1569,7 +1616,8 @@ def classify_survey(
                 reply = rs.newest_contest_reply(p.number)
                 through = meta.data.get("replies_through")
                 through = through if isinstance(through, int) else 0
-                pending_contest = bool(reply and reply["id"] > through)
+                answered = _answered_contest_reply(counters, p.number, p.head_oid, scope)
+                pending_contest = bool(reply and not contest_reply_answered(reply, through, answered))
             if not blocking and rs.ledger_approved(p.number, p.head_oid):
                 # The fix-round cap counts rounds without an approval in between, so the heads sent
                 # back before this approval no longer count (work_units._fix_cap_reached).
