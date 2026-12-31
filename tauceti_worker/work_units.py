@@ -357,6 +357,49 @@ def _note_answered_contest(w, pr: int, head: str, reply_id: int) -> None:
             pass
 
 
+def _review_log_text(logf) -> str:
+    try:
+        return Path(logf).read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def _clean_completed_contest_evidence(w, pr: int, head: str, reply_id: int, result, logf) -> bool:
+    """Whether GitHub's published board shows this contest reply adjudicated at `head`.
+
+    `changed=false` is not that evidence: a diff-guard skip, a missing thread history, and a
+    block that halted the rubric sweep can all return unchanged. The published scoreboard is
+    the engine's own GitHub read. A block leaves later rubrics `absent` and still advances the
+    global `replies_through` to the highest id any rubric saw, so that watermark is trusted
+    only on a board with no block and no absent rubric.
+    """
+    if not isinstance(result, dict) or result.get("outcome") == "diff-guard":
+        return False
+    log_text = _review_log_text(logf)
+    if "Thread reply history unavailable" in log_text or "unchanged:completed" not in log_text:
+        return False
+    reader = getattr(w.rs, "gh_meta", None)
+    if not callable(reader) or type(reply_id) is not int or reply_id <= 0:
+        return False
+    from .github_transport import read_context
+
+    try:
+        with read_context(fresh=True, direct=True, retry=False):
+            meta = reader(pr, force=True)
+    except (OSError, TypeError, ValueError, AttributeError):
+        return False
+    if getattr(meta, "provenance", "") in ("stale", "fetch_failed", "missing", "deferred"):
+        return False
+    data = getattr(meta, "data", None)
+    if not isinstance(data, dict) or str(data.get("head_sha") or "") != head:
+        return False
+    states = data.get("states") or {}
+    if not isinstance(states, dict) or any(state in ("blocking_block", "absent") for state in states.values()):
+        return False
+    through = data.get("replies_through")
+    return type(through) is int and reply_id <= through
+
+
 def _fix_cap_spent(w, c: Candidate) -> bool:
     """Whether review already sent back MAX_FIX_ROUNDS_WITHOUT_APPROVAL other heads of this PR on this host."""
     return len(peer_claims.fixed_heads(_claim_scope(w), c.pr) - {c.head}) >= MAX_FIX_ROUNDS_WITHOUT_APPROVAL
@@ -2618,11 +2661,12 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
                 # The guard record governs a diff-guard outcome, green build included.
                 _note_published(w, pr, head, github_started, shared=result.get("outcome") != "diff-guard")
                 # A contest the engine found already answered on GitHub must not be re-offered
-                # from a stale mirrored watermark. Record the reply id, not the round's time:
-                # a later partial publication uses the timestamp record, which contest
-                # selection ignores while an integer watermark is present.
-                if c.contest:
-                    _note_answered_contest(w, pr, head, getattr(c, "contest_reply_id", 0))
+                # from a stale mirrored watermark. Record the reply id only when the published
+                # board itself covers it on a clean completed review. `changed=false` alone is
+                # not that evidence.
+                reply_id = getattr(c, "contest_reply_id", 0)
+                if c.contest and _clean_completed_contest_evidence(w, pr, head, reply_id, result, logf):
+                    _note_answered_contest(w, pr, head, reply_id)
                 w.rs.bust(pr)
                 from .activity import select
 

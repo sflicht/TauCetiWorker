@@ -59,8 +59,9 @@ use the direct facade and its existing transport budgets.
 A missing scoreboard in a complete issue
 history means absence; missing issue coverage uses the existing comment reader.
 Partial review coverage similarly uses the existing contest reader. When a
-contest round finds the reply already answered on GitHub, workers sharing the
-host state skip that same reply id at that head even if the mirrored scoreboard
+contest round's completed-review check and a direct scoreboard read show that
+reply covered on a board with no block and no absent rubric, workers sharing
+the host state skip that same reply id at that head even if the mirrored
 watermark is stale; a newer reply id is still offered. Claim expiry
 is checked against the worker clock and the exact head, never against projection
 time. Existing targeted checks and post-write cache invalidation discard the

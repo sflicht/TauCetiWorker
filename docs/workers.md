@@ -146,11 +146,14 @@ work (bump work and priority reviews) and returns to its focus area when none is
 Everything else that
 guards a review still applies: the build must be green, one worker claims each head, an
 unchanged head is not reviewed again, a review that errors backs off, and contest replies are
-still answered. After a contest round the review engine reports unchanged, the worker records
-that reply id as answered at the current head, for itself and for peers sharing the host state,
-so a stale mirrored `replies_through` cannot keep offering the same contest. A newer author
-reply is still offered, a new head is reviewed normally, and a contest round that posts writes
-no such record. Only reviews move: fixes, CI repairs and rebases of a priority PR keep their
+still answered. After a contest round, the worker records that reply id as answered at the
+current head only when the engine's completed-review check ran against available thread history
+and a direct read of the published scoreboard shows the reply covered, with no blocking rubric
+and no rubric left absent. Diff-guard skips, unavailable thread history, and a block that halted
+the round write no such record. Peers sharing the host state honour the record, so a stale
+mirrored `replies_through` cannot keep offering the same contest. A newer author reply is still
+offered, a new head is reviewed normally, and a contest round that posts writes no such record.
+Until the mirror catches up, a contest on a block-halted head can still be offered again. Only reviews move: fixes, CI repairs and rebases of a priority PR keep their
 usual place, so the fleet does not race other agents pushing to it. Labels are read with each
 round's survey (GitHub's shared state takes label changes from webhooks), so a newly labelled
 PR is picked up by the next worker to start a round.

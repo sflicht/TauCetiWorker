@@ -122,20 +122,51 @@ class AnsweredContest(unittest.TestCase):
     def offered_contest(self, reply_id, **kwargs):
         return self.review_survey([contest_row(reply_id, **kwargs)])
 
-    def drive_contest(self, *, changed, reply_id=ANSWERED_REPLY, rubric="api-design"):
+    def clean_board(self, *, through=ANSWERED_REPLY, states=None, head=HEAD, provenance="fresh"):
+        return Meta(
+            {
+                "head_sha": head,
+                "replies_through": through,
+                "states": states or {"api-design": "blocking_request", "reuse": "blocking_request"},
+            },
+            provenance,
+        )
+
+    def drive_contest(
+        self,
+        *,
+        changed,
+        reply_id=ANSWERED_REPLY,
+        rubric="api-design",
+        outcome=None,
+        log_lines=None,
+        board=None,
+        counters=None,
+    ):
         recorded = []
+        board = self.clean_board() if board is None else board
         w = SimpleNamespace(
             gh=self.gh,
             cfg=self.cfg,
-            counters=self.counters,
-            rs=SimpleNamespace(review_rounds=lambda *_: 1, bust=lambda _: None),
+            counters=counters or self.counters,
+            rs=SimpleNamespace(
+                review_rounds=lambda *_: 1,
+                bust=lambda _: None,
+                gh_meta=lambda pr, force=False: board,
+            ),
         )
         candidate = SimpleNamespace(pr=10, head=HEAD, contest=rubric, contest_reply_id=reply_id)
+        lines = ["review preparation check: unchanged:completed (0.010s)"] if log_lines is None else log_lines
 
         def engine(*args, **kwargs):
-            path = args[1].parent / "review-results" / (args[1].stem + ".json")
+            log = args[1]
+            log.write_text("\n".join(lines) + "\n")
+            path = log.parent / "review-results" / (log.stem + ".json")
             path.parent.mkdir(exist_ok=True)
-            path.write_text(json.dumps({"head_sha": HEAD, "changed": changed}))
+            payload = {"head_sha": HEAD, "changed": changed}
+            if outcome:
+                payload["outcome"] = outcome
+            path.write_text(json.dumps(payload))
             return 0
 
         with (
@@ -234,6 +265,88 @@ class AnsweredContest(unittest.TestCase):
             self.offered_contest(30, through=20, rubric="reuse"),
             [(10, "reuse", 30, "author contest on reuse")],
         )
+
+    def test_a_diff_guard_unchanged_result_writes_no_answered_record(self):
+        rc, recorded = self.drive_contest(changed=False, outcome="diff-guard")
+        self.assertIsNone(rc)
+        self.assertEqual(recorded, [])
+        self.assertEqual(self.counters.answered_contest_reply(10, HEAD), 0)
+        self.assertEqual(
+            self.offered_contest(ANSWERED_REPLY),
+            [(10, "api-design", ANSWERED_REPLY, "author contest on api-design")],
+        )
+
+    def test_unavailable_thread_history_writes_no_answered_record(self):
+        rc, recorded = self.drive_contest(
+            changed=False,
+            log_lines=[
+                "Thread reply history unavailable; cannot establish that there is no new contest.",
+                "Review unchanged: already published; selecting other work.",
+            ],
+        )
+        self.assertIsNone(rc)
+        self.assertEqual(recorded, [])
+        self.assertEqual(self.counters.answered_contest_reply(10, HEAD), 0)
+        self.assertEqual(
+            self.offered_contest(ANSWERED_REPLY),
+            [(10, "api-design", ANSWERED_REPLY, "author contest on api-design")],
+        )
+
+    def blocked_board(self, through, *, blocked="correctness", skipped="reuse"):
+        return self.clean_board(
+            through=through,
+            states={blocked: "blocking_block", skipped: "absent", "api-design": "blocking_request"},
+        )
+
+    def test_a_block_halt_does_not_hide_an_unanswered_reply_on_the_skipped_rubric(self):
+        # Two workers share host state. Worker A posts a block and stops; the board's global
+        # replies_through is the max id any rubric saw. Worker B's empty ledger then sees
+        # unchanged:completed. Recording that max would hide the skipped rubric's reply.
+        shared = tempfile.TemporaryDirectory()
+        self.addCleanup(shared.cleanup)
+        for blocked_reply, skipped_reply in ((30, 20), (20, 30)):
+            with self.subTest(blocked=blocked_reply, skipped=skipped_reply):
+                self.counters = Counters(self.cfg)
+                newest = max(blocked_reply, skipped_reply)
+                with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=shared.name):
+                    rc, recorded = self.drive_contest(
+                        changed=False,
+                        reply_id=newest,
+                        rubric="correctness" if blocked_reply == newest else "reuse",
+                        board=self.blocked_board(newest),
+                    )
+                    self.assertIsNone(rc)
+                    self.assertEqual(recorded, [])
+                    self.assertEqual(peer_claims.answered_contest_reply("org/repo", 10, HEAD), 0)
+                    peer = Counters(SimpleNamespace(state=Path(shared.name) / f"peer-{newest}"))
+                    offered = self.review_survey(
+                        [contest_row(newest, through=10, rubric="correctness" if blocked_reply == newest else "reuse")],
+                        counters=peer,
+                    )
+                    self.assertEqual(
+                        offered[0][:3],
+                        (10, "correctness" if blocked_reply == newest else "reuse", newest),
+                    )
+                # After the higher reply is gone, the skipped rubric's reply is the one offered.
+                # Recording it from an unchanged round would hide a contest that never ran.
+                self.counters = Counters(self.cfg)
+                with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=shared.name):
+                    rc, recorded = self.drive_contest(
+                        changed=False,
+                        reply_id=skipped_reply,
+                        rubric="reuse",
+                        board=self.blocked_board(max(blocked_reply, skipped_reply)),
+                    )
+                    self.assertIsNone(rc)
+                    self.assertEqual(recorded, [])
+                    peer = Counters(SimpleNamespace(state=Path(shared.name) / f"peer-left-{skipped_reply}"))
+                    self.assertEqual(
+                        self.review_survey(
+                            [contest_row(skipped_reply, through=10, rubric="reuse")],
+                            counters=peer,
+                        )[0][:3],
+                        (10, "reuse", skipped_reply),
+                    )
 
     def test_a_peer_honours_only_the_host_shared_record(self):
         # (e) Another worker on the host has no per-worker file, only the shared record.
